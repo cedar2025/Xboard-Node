@@ -22,14 +22,17 @@ DEFAULT_DOWNLOAD_BASE="https://github.com/coder6380/Xboard-Node/releases"
 
 ACTION="install"
 MODE=""
+MODE_SET=0
 PANEL_URL=""
 TOKEN=""
 NODE_ID=""
 NODE_TYPE=""
 MACHINE_ID=""
 KERNEL_TYPE="singbox"
+KERNEL_SET=0
 RELEASE_VERSION="latest"
 HEALTH_PORT=65530
+HEALTH_SET=0
 HEALTH_ENABLED=1
 RUNTIME_GOMEMLIMIT=""
 RUNTIME_GOGC=""
@@ -83,6 +86,13 @@ usage() {
     --yes, -y            Non-interactive confirmation
     --force-reconfigure  Kept for CLI compatibility
 
+  EXAMPLES:
+    sudo bash install.sh
+    sudo bash install.sh --panel https://panel.example.com --token TOKEN --node-id 1
+    sudo bash install.sh --panel https://panel.example.com --token TOKEN --machine-id 1
+    sudo bash install.sh upgrade
+    sudo bash install.sh uninstall --purge --yes
+
 HELP
 }
 
@@ -98,8 +108,8 @@ parse_args() {
                 fi
                 ACTION="$1"; action_set=1; shift
                 ;;
-            --mode=*)         MODE="${1#*=}"; shift ;;
-            --mode)           require_val $# "$1"; MODE="$2"; shift 2 ;;
+            --mode=*)         MODE="${1#*=}"; MODE_SET=1; shift ;;
+            --mode)           require_val $# "$1"; MODE="$2"; MODE_SET=1; shift 2 ;;
             --panel=*|--panel-url=*|-a=*|--api=*) PANEL_URL="${1#*=}"; shift ;;
             --panel|--panel-url|-a|--api) require_val $# "$1"; PANEL_URL="$2"; shift 2 ;;
             --token=*|-t=*)   TOKEN="${1#*=}"; shift ;;
@@ -110,16 +120,16 @@ parse_args() {
             --node-type|-T)   require_val $# "$1"; NODE_TYPE="$2"; shift 2 ;;
             --machine-id=*)   MACHINE_ID="${1#*=}"; shift ;;
             --machine-id)     require_val $# "$1"; MACHINE_ID="$2"; shift 2 ;;
-            --kernel=*|-k=*)  KERNEL_TYPE="${1#*=}"; shift ;;
-            --kernel|-k)      require_val $# "$1"; KERNEL_TYPE="$2"; shift 2 ;;
+            --kernel=*|-k=*)  KERNEL_TYPE="${1#*=}"; KERNEL_SET=1; shift ;;
+            --kernel|-k)      require_val $# "$1"; KERNEL_TYPE="$2"; KERNEL_SET=1; shift 2 ;;
             --version=*)      RELEASE_VERSION="${1#*=}"; shift ;;
             --version)        require_val $# "$1"; RELEASE_VERSION="$2"; shift 2 ;;
             --binary=*)       BINARY_SOURCE="${1#*=}"; shift ;;
             --binary)         require_val $# "$1"; BINARY_SOURCE="$2"; shift 2 ;;
             --xbctl-binary=*) CLI_BINARY_SOURCE="${1#*=}"; shift ;;
             --xbctl-binary)   require_val $# "$1"; CLI_BINARY_SOURCE="$2"; shift 2 ;;
-            --health-port=*)  HEALTH_PORT="${1#*=}"; shift ;;
-            --health-port)    require_val $# "$1"; HEALTH_PORT="$2"; shift 2 ;;
+            --health-port=*)  HEALTH_PORT="${1#*=}"; HEALTH_SET=1; shift ;;
+            --health-port)    require_val $# "$1"; HEALTH_PORT="$2"; HEALTH_SET=1; shift 2 ;;
             --gomemlimit=*)   RUNTIME_GOMEMLIMIT="${1#*=}"; shift ;;
             --gomemlimit)     require_val $# "$1"; RUNTIME_GOMEMLIMIT="$2"; shift 2 ;;
             --gogc=*)         RUNTIME_GOGC="${1#*=}"; shift ;;
@@ -238,7 +248,7 @@ validate_positive_int() {
 }
 
 validate_install_request() {
-    [ -n "$PANEL_URL" ] || { log_error "Panel URL is required"; exit 1; }
+    [ -n "$PANEL_URL" ] || { log_error "Panel URL is required (use --panel URL or run interactively; see 'install.sh --help')"; exit 1; }
     TOKEN="${TOKEN#"${TOKEN%%[![:space:]]*}"}"
     TOKEN="${TOKEN%"${TOKEN##*[![:space:]]}"}"
     [ -n "$TOKEN" ] || { log_error "Token is required"; exit 1; }
@@ -526,12 +536,96 @@ perform_status() {
     log_warn "xboard-node is not installed (xbctl not found at ${CLI_PATH})"
 }
 
+prompt_menu_if_empty() {
+    if [ "$#" -eq 0 ] && [ -t 0 ]; then
+        echo
+        echo -e "${BOLD}xboard-node 安装与管理${NC}"
+        echo "  1) 安装 / 新增绑定 (默认)"
+        echo "  2) 升级"
+        echo "  3) 查看状态"
+        echo "  4) 卸载"
+        local choice=""
+        read -r -p "请选择操作 [1-4]: " choice || exit 1
+        case "${choice:-1}" in
+            1) ACTION="install" ;;
+            2) ACTION="upgrade" ;;
+            3) ACTION="status" ;;
+            4) ACTION="uninstall" ;;
+            *) log_error "无效选择: ${choice}"; exit 1 ;;
+        esac
+    fi
+}
+
+prompt_install_args() {
+    [ -t 0 ] || return 0
+    local prompted=0
+    if [ "${MODE_SET:-0}" -eq 0 ] && [ -z "$NODE_ID" ] && [ -z "$MACHINE_ID" ]; then
+        local mode_choice=""
+        echo
+        echo "选择部署模式:"
+        echo "  1) node 单节点模式 (默认)"
+        echo "  2) machine 机器模式"
+        read -r -p "请选择 [1-2]: " mode_choice || exit 1
+        case "${mode_choice:-1}" in
+            1|node)    MODE="node" ;;
+            2|machine) MODE="machine" ;;
+            *) log_error "无效模式: ${mode_choice}"; exit 1 ;;
+        esac
+        prompted=1
+    fi
+    if [ -z "$PANEL_URL" ]; then
+        read -r -p "面板地址 (例如 https://panel.example.com): " PANEL_URL || exit 1
+        prompted=1
+    fi
+    if [ -z "$TOKEN" ]; then
+        read -r -p "面板 Token: " TOKEN || exit 1
+        prompted=1
+    fi
+    if [ "$MODE" = machine ]; then
+        if [ -z "$MACHINE_ID" ]; then
+            read -r -p "机器 ID (Machine ID): " MACHINE_ID || exit 1
+            prompted=1
+        fi
+    else
+        if [ -z "$NODE_ID" ]; then
+            read -r -p "节点 ID (Node ID): " NODE_ID || exit 1
+            prompted=1
+        fi
+    fi
+    if [ "$prompted" -eq 1 ]; then
+        if [ "${KERNEL_SET:-0}" -eq 0 ]; then
+            local k_choice=""
+            read -r -p "选择内核 [1=singbox(默认), 2=xray]: " k_choice || exit 1
+            case "${k_choice:-1}" in
+                1|singbox|sing-box) KERNEL_TYPE="singbox" ;;
+                2|xray|xray-core)   KERNEL_TYPE="xray" ;;
+                *) log_error "无效内核: ${k_choice}"; exit 1 ;;
+            esac
+        fi
+        if [ "${HEALTH_SET:-0}" -eq 0 ] && [ ! -f "$CONFIG_FILE" ]; then
+            local hp_input=""
+            read -r -p "健康检查端口 [默认 65530, 0=禁用]: " hp_input || exit 1
+            if [ -n "$hp_input" ]; then
+                HEALTH_PORT="$hp_input"
+            fi
+        fi
+    fi
+}
+
 main() {
-    parse_args "$@"
+    prompt_menu_if_empty "$@"
+    if [ "$#" -gt 0 ]; then
+        parse_args "$@"
+    fi
     case "$ACTION" in
         help)      usage; exit 0 ;;
         status)    ensure_systemd; perform_status; exit 0 ;;
-        install)   check_root; ensure_systemd; detect_arch; detect_os; install_dependencies; perform_install ;;
+        install)
+            check_root
+            prompt_install_args
+            validate_install_request
+            ensure_systemd; detect_arch; detect_os; install_dependencies; perform_install
+            ;;
         upgrade)   check_root; ensure_systemd; detect_arch; detect_os; install_dependencies; perform_upgrade ;;
         uninstall) check_root; ensure_systemd; perform_uninstall ;;
         *)         log_error "Unknown action: $ACTION"; usage; exit 1 ;;

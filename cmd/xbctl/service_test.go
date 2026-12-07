@@ -367,6 +367,7 @@ func TestInstallShPerformInstallLoadsHealthPortAndSkipsDepsOnUninstall(t *testin
 ACTION="uninstall"
 log_error() { printf '%s\n' "$1" >&2; }
 usage() { :; }
+prompt_menu_if_empty() { :; }
 parse_args() { :; }
 check_root() { :; }
 ensure_systemd() { :; }
