@@ -108,17 +108,17 @@ docker run -d --name xboard-node --restart=always --network=host \
 
 The installer creates `/etc/xboard-node/config.yml` and stores credentials in `/etc/xboard-node/credentials.env`. Configuration and backups may contain secrets; back them up and restrict access before making changes. See [config.yml.example](config.yml.example): both legacy single-node and `instances` formats are supported, and instance settings can override top-level defaults. Environment variables override file configuration and may affect every instance in a multi-instance deployment.
 
-Add a node or machine binding (add commands use `--panel-url`):
+Add a node or machine binding (`--panel-url` is also accepted as an alias):
 
 ```bash
-sudo xbctl bind add-node --panel-url https://panel.example.com --token TOKEN --node-id 2
+sudo xbctl bind add-node --panel https://panel.example.com --token TOKEN --node-id 2
 ```
 
 ```bash
-sudo xbctl bind add-machine --panel-url https://panel.example.com --token MACHINE_TOKEN --machine-id 2
+sudo xbctl bind add-machine --panel https://panel.example.com --token MACHINE_TOKEN --machine-id 2
 ```
 
-List instances and remove by instance ID, or remove by panel and node ID (the latter uses `--panel`):
+List instances and remove by instance ID, or remove by panel and node ID:
 
 ```bash
 xbctl list

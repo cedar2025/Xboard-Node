@@ -221,12 +221,12 @@ func printUsage() {
   xbctl list [--output text|json]
   xbctl instance list [--output text|json]
   xbctl instance get <id> [--output text|json]
-  xbctl config init --mode node|machine --panel-url URL --token TOKEN [flags]
+  xbctl config init --mode node|machine --panel URL --token TOKEN [flags]
   xbctl config health-port [--config PATH]
   xbctl service status|start|stop|restart|enable|disable|logs
   xbctl health
-  xbctl bind add-node --panel-url URL --token TOKEN --node-id ID [--node-type TYPE] [--kernel singbox|xray]
-  xbctl bind add-machine --panel-url URL --token TOKEN --machine-id ID [--kernel singbox|xray]
+  xbctl bind add-node --panel URL --token TOKEN --node-id ID [--node-type TYPE] [--kernel singbox|xray]
+  xbctl bind add-machine --panel URL --token TOKEN --machine-id ID [--kernel singbox|xray]
   xbctl bind remove <instance-id>
   xbctl bind remove-node --panel URL --node-id ID
   xbctl bind remove-machine --panel URL --machine-id ID
@@ -796,7 +796,7 @@ func parseRemoveNodeArgs(args []string) (string, int, error) {
 			return args[i], nil
 		}
 		switch arg {
-		case "--panel", "-a", "--api":
+		case "--panel", "--panel-url", "-a", "--api":
 			v, err := nextVal(arg)
 			if err != nil {
 				return "", 0, err
@@ -845,7 +845,7 @@ func parseRemoveMachineArgs(args []string) (string, int, error) {
 			return args[i], nil
 		}
 		switch arg {
-		case "--panel", "-a", "--api":
+		case "--panel", "--panel-url", "-a", "--api":
 			v, err := nextVal(arg)
 			if err != nil {
 				return "", 0, err
@@ -1595,7 +1595,7 @@ func runConfigInit(args []string) error {
 				return err
 			}
 			mode = v
-		case "--panel-url":
+		case "--panel", "--panel-url", "-a", "--api":
 			v, err := nextVal()
 			if err != nil {
 				return err
@@ -1695,7 +1695,7 @@ func runConfigInit(args []string) error {
 		return fmt.Errorf("unsupported --mode: %s (must be node or machine)", mode)
 	}
 	if panelURL == "" {
-		return errors.New("--panel-url is required")
+		return errors.New("--panel is required")
 	}
 	if token == "" {
 		return errors.New("--token is required")

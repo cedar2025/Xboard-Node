@@ -100,8 +100,8 @@ parse_args() {
                 ;;
             --mode=*)         MODE="${1#*=}"; shift ;;
             --mode)           require_val $# "$1"; MODE="$2"; shift 2 ;;
-            --panel=*|-a=*|--api=*) PANEL_URL="${1#*=}"; shift ;;
-            --panel|-a|--api) require_val $# "$1"; PANEL_URL="$2"; shift 2 ;;
+            --panel=*|--panel-url=*|-a=*|--api=*) PANEL_URL="${1#*=}"; shift ;;
+            --panel|--panel-url|-a|--api) require_val $# "$1"; PANEL_URL="$2"; shift 2 ;;
             --token=*|-t=*)   TOKEN="${1#*=}"; shift ;;
             --token|-t)       require_val $# "$1"; TOKEN="$2"; shift 2 ;;
             --node-id=*|-n=*) NODE_ID="${1#*=}"; shift ;;
@@ -316,7 +316,7 @@ load_health_port_from_config() {
 
 render_config() {
     local init_args=(
-        config init --mode "$MODE" --panel-url "$PANEL_URL"
+        config init --mode "$MODE" --panel "$PANEL_URL"
         --kernel "${KERNEL_TYPE:-singbox}" --health-port "${HEALTH_PORT:-0}"
         --token "$TOKEN" --version "$RELEASE_VERSION"
         --output "$TMP_DIR/config.yml" --credentials-out "$TMP_DIR/credentials.env"

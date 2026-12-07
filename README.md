@@ -108,17 +108,17 @@ docker run -d --name xboard-node --restart=always --network=host \
 
 安装器生成 `/etc/xboard-node/config.yml`，并将凭据保存在 `/etc/xboard-node/credentials.env`。配置及备份均可能包含敏感信息；更改前请备份并限制访问权限。配置格式见 [config.yml.example](config.yml.example)：支持传统单节点格式和 `instances` 多实例格式，实例配置可覆盖顶层默认值。环境变量会覆盖文件配置；多实例环境下覆盖可能影响每个实例。
 
-添加节点或机器绑定（注意添加使用 `--panel-url`）：
+添加节点或机器绑定（同时兼容 `--panel-url` 别名）：
 
 ```bash
-sudo xbctl bind add-node --panel-url https://panel.example.com --token TOKEN --node-id 2
+sudo xbctl bind add-node --panel https://panel.example.com --token TOKEN --node-id 2
 ```
 
 ```bash
-sudo xbctl bind add-machine --panel-url https://panel.example.com --token MACHINE_TOKEN --machine-id 2
+sudo xbctl bind add-machine --panel https://panel.example.com --token MACHINE_TOKEN --machine-id 2
 ```
 
-查看实例并按实例 ID 删除，或按面板及节点 ID 删除（后者使用 `--panel`）：
+查看实例并按实例 ID 删除，或按面板及节点 ID 删除：
 
 ```bash
 xbctl list

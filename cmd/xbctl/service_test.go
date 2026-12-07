@@ -583,3 +583,29 @@ func TestRunConfigInitClearsHealthPortWhenReplacingNonFirstInstance(t *testing.T
 		t.Fatalf("ValidateStartupLayout failed after replacing non-first instance: %v", err)
 	}
 }
+
+func TestPanelAndPanelURLAliasesUnified(t *testing.T) {
+	dir := t.TempDir()
+	for i, flag := range []string{"--panel", "--panel-url"} {
+		cfgPath := filepath.Join(dir, fmt.Sprintf("cfg-%d.yml", i))
+		credPath := filepath.Join(dir, fmt.Sprintf("cred-%d.env", i))
+		metaPath := filepath.Join(dir, fmt.Sprintf("meta-%d.json", i))
+		if err := runConfigInit([]string{
+			"--output", cfgPath,
+			"--credentials-out", credPath,
+			"--meta", metaPath,
+			"--mode", "node",
+			flag, "https://panel.example.com",
+			"--token", "tok",
+			"--node-id", "1",
+		}); err != nil {
+			t.Fatalf("runConfigInit with %s failed: %v", flag, err)
+		}
+		if gotPanel, gotID, err := parseRemoveNodeArgs([]string{flag, "https://panel.example.com", "--node-id", "1"}); err != nil || gotPanel != "https://panel.example.com" || gotID != 1 {
+			t.Fatalf("parseRemoveNodeArgs(%s) = (%q, %d, %v)", flag, gotPanel, gotID, err)
+		}
+		if gotPanel, gotID, err := parseRemoveMachineArgs([]string{flag, "https://panel.example.com", "--machine-id", "2"}); err != nil || gotPanel != "https://panel.example.com" || gotID != 2 {
+			t.Fatalf("parseRemoveMachineArgs(%s) = (%q, %d, %v)", flag, gotPanel, gotID, err)
+		}
+	}
+}
