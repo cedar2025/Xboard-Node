@@ -34,35 +34,37 @@ apk add --no-cache bash curl ca-certificates
 
 OpenRC must actually be running, with `rc-service`, `rc-update` and `supervise-daemon` available. Ordinary containers often do not run an init system. Examples below use `sudo`; root users should omit it.
 
-### 2. Download the installer
+### 2. Install and initialize
+
+Run the installer to check whether `/usr/local/bin/{xboard-node,xbctl}`, `/etc/xboard-node/{config.yml,credentials.env,install-meta.json}`, and the systemd / OpenRC service file exist, downloading or initializing any missing items (skipping existing ones without overwriting):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/coder6380/Xboard-Node/fix-dev/install.sh -o install.sh
+sudo bash <(curl -fsSL https://raw.githubusercontent.com/coder6380/Xboard-Node/fix-dev/install.sh)
 ```
 
-Inspect the downloaded script before running it. The script comes from the `fix-dev` branch, but downloads binaries from the latest stable Release by default; they may not be the same version. For newer features such as Alpine support, verify the chosen Release includes them, or select a published version using `--version`.
+The script comes from the `fix-dev` branch and downloads binaries from the latest stable Release by default. To pass options (such as `--kernel xray`, `--health-port 0`, `--version v3.0.0`, or `--help`), append them at the end:
 
-### 3. Choose a deployment mode
+```bash
+sudo bash <(curl -fsSL https://raw.githubusercontent.com/coder6380/Xboard-Node/fix-dev/install.sh) --version v3.0.0
+```
+
+### 3. Bind to panel and start service
+
+After initialization, bind a node or machine using `xbctl` (which also starts the service):
 
 **Node mode:** use the panel server token and node ID.
 
 ```bash
-sudo bash install.sh --mode node --panel https://panel.example.com --token TOKEN --node-id 1
+sudo xbctl bind add-node --panel https://panel.example.com --token TOKEN --node-id 1
 ```
 
 **Machine mode:** use the machine token and machine ID.
 
 ```bash
-sudo bash install.sh --mode machine --panel https://panel.example.com --token MACHINE_TOKEN --machine-id 1
+sudo xbctl bind add-machine --panel https://panel.example.com --token MACHINE_TOKEN --machine-id 1
 ```
 
-The default kernel is `singbox`; use `--kernel xray` to select Xray. Use `--version v3.0.0` to select a published Release. The health-check port defaults to `65530`; use `--health-port 0` to disable it. For other options:
-
-```bash
-bash install.sh help
-```
-
-Re-running installation merges or replaces the relevant instance configuration. Back up existing configuration and credentials first.
+Re-running a bind merges or replaces the relevant instance configuration. Back up existing configuration and credentials first.
 
 ### 4. Check the service
 
@@ -108,7 +110,7 @@ docker run -d --name xboard-node --restart=always --network=host \
 
 The installer creates `/etc/xboard-node/config.yml` and stores credentials in `/etc/xboard-node/credentials.env`. Configuration and backups may contain secrets; back them up and restrict access before making changes. See [config.yml.example](config.yml.example): both legacy single-node and `instances` formats are supported, and instance settings can override top-level defaults. Environment variables override file configuration and may affect every instance in a multi-instance deployment.
 
-Add a node or machine binding (`--panel-url` is also accepted as an alias):
+Add a node or machine binding:
 
 ```bash
 sudo xbctl bind add-node --panel https://panel.example.com --token TOKEN --node-id 2
@@ -177,7 +179,7 @@ Key paths:
 
 ## Upgrade and uninstall
 
-Back up configuration, credentials and data before upgrading. For routine online upgrades, `xbctl` is recommended (includes version checks, rollback on failure, service restart and metadata updates):
+Back up configuration, credentials and data before upgrading. Upgrades and uninstallation are handled by `xbctl` (with version checks, rollback on failure, service restart and metadata updates):
 
 ```bash
 sudo xbctl upgrade
@@ -185,16 +187,6 @@ sudo xbctl upgrade
 
 ```bash
 sudo xbctl upgrade --version v3.0.0
-```
-
-You can also run `install.sh upgrade`; online upgrades delegate directly to `xbctl upgrade`, while passing local binaries via `--binary` / `--xbctl-binary` (or running without `xbctl` installed) replaces binaries via the script, regenerates the service file and checks health:
-
-```bash
-sudo bash install.sh upgrade
-```
-
-```bash
-sudo bash install.sh upgrade --version v3.0.0
 ```
 
 Uninstallation keeps configuration and credentials under `/etc/xboard-node` by default and asks for confirmation:
@@ -209,7 +201,7 @@ sudo xbctl uninstall
 sudo xbctl uninstall --purge --yes
 ```
 
-The uninstall command does not remove the OpenRC log file automatically; handle it separately if needed. You can also uninstall using the downloaded `install.sh uninstall` command.
+The uninstall command does not remove the OpenRC log file automatically; handle it separately if needed.
 
 ## Troubleshooting
 

@@ -20,7 +20,7 @@ func TestConfigInitSecondInstanceClearsDuplicateHealthPort(t *testing.T) {
 		"--config", cfgPath, "--output", cfgPath,
 		"--credentials-in", credPath, "--credentials-out", credPath,
 		"--meta", metaPath,
-		"--mode", "node", "--panel-url", "https://panel-a.example.com",
+		"--mode", "node", "--panel", "https://panel-a.example.com",
 		"--node-id", "1", "--token", "tok1", "--health-port", "65530",
 		"--install-root", dir,
 	}); err != nil {
@@ -32,7 +32,7 @@ func TestConfigInitSecondInstanceClearsDuplicateHealthPort(t *testing.T) {
 		"--config", cfgPath, "--output", cfgPath,
 		"--credentials-in", credPath, "--credentials-out", credPath,
 		"--meta", metaPath,
-		"--mode", "node", "--panel-url", "https://panel-b.example.com",
+		"--mode", "node", "--panel", "https://panel-b.example.com",
 		"--node-id", "2", "--token", "tok2", "--health-port", "65530",
 		"--install-root", dir,
 	}); err != nil {
@@ -66,7 +66,7 @@ func TestConfigInitRejectsCorruptExistingConfigAndUnknownFlags(t *testing.T) {
 
 	err := runConfigInit([]string{
 		"--config", cfgPath, "--output", cfgPath,
-		"--mode", "node", "--panel-url", "https://panel.example.com",
+		"--mode", "node", "--panel", "https://panel.example.com",
 		"--node-id", "1", "--token", "tok",
 	})
 	if err == nil {

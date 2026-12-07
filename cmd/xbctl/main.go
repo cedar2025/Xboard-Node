@@ -407,7 +407,7 @@ func runBindAddWith(mode string, args []string, initConfig func([]string) error,
 		"--meta", defaultMetaPath,
 		"--install-root", defaultInstallRoot,
 	}
-	// Pass through remaining args (--panel-url, --token, --node-id, --machine-id, --kernel, etc.)
+	// Pass through remaining args (--panel, --token, --node-id, --machine-id, --kernel, etc.)
 	initArgs = append(initArgs, args...)
 
 	if err := initConfig(initArgs); err != nil {
@@ -796,7 +796,7 @@ func parseRemoveNodeArgs(args []string) (string, int, error) {
 			return args[i], nil
 		}
 		switch arg {
-		case "--panel", "--panel-url", "-a", "--api":
+		case "--panel", "-a", "--api":
 			v, err := nextVal(arg)
 			if err != nil {
 				return "", 0, err
@@ -845,7 +845,7 @@ func parseRemoveMachineArgs(args []string) (string, int, error) {
 			return args[i], nil
 		}
 		switch arg {
-		case "--panel", "--panel-url", "-a", "--api":
+		case "--panel", "-a", "--api":
 			v, err := nextVal(arg)
 			if err != nil {
 				return "", 0, err
@@ -1394,21 +1394,25 @@ func instanceAwareHealth() string {
 	return instanceAwareHealthAt(defaultConfigPath, defaultMetaPath)
 }
 
-// instanceAwareHealthAt 使用指定配置和元数据路径检查本地健康端点。
-func instanceAwareHealthAt(configPath, metaPath string) string {
+func configuredHealthPort(configPath, metaPath string) int {
 	// Match xboard-node & runConfigHealthPort: when instances are configured,
 	// only instances[0].HealthPort is served; otherwise fall back to top-level HealthPort.
-	port := 0
 	if root, err := loadWritableRootConfig(configPath); err == nil {
 		instances := normalizeRootInstances(root)
 		if len(instances) > 0 {
-			port = instances[0].HealthPort
-		} else {
-			port = root.HealthPort
+			return instances[0].HealthPort
 		}
-	} else if meta, err := loadInstallMeta(metaPath); err == nil && len(meta.Instances) > 0 {
-		port = meta.Instances[0].HealthPort
+		return root.HealthPort
 	}
+	if meta, err := loadInstallMeta(metaPath); err == nil && len(meta.Instances) > 0 {
+		return meta.Instances[0].HealthPort
+	}
+	return 0
+}
+
+// instanceAwareHealthAt 使用指定配置和元数据路径检查本地健康端点。
+func instanceAwareHealthAt(configPath, metaPath string) string {
+	port := configuredHealthPort(configPath, metaPath)
 	if port <= 0 {
 		return "disabled"
 	}
@@ -1449,41 +1453,6 @@ func latestInstanceID(instances []*config.Config) string {
 		return id
 	}
 	return ""
-}
-
-func regenerateServiceFile() error {
-	return regenerateServiceFileWith(writeServiceFile)
-}
-
-// regenerateServiceFileWith 注入写入操作，避免测试改动系统服务文件。
-func regenerateServiceFileWith(write func(string) error) error {
-	return write(serviceFilePath)
-}
-
-// writeServiceFile 将服务定义写入指定路径，生产环境仍使用原有路径。
-func writeServiceFile(path string) error {
-	unit := fmt.Sprintf(`[Unit]
-Description=Xboard Node Backend
-Documentation=https://github.com/coder6380/Xboard-Node
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=%s
-EnvironmentFile=-%s
-ExecStart=%s -c %s
-Restart=always
-RestartSec=5
-LimitNOFILE=1048576
-NoNewPrivileges=true
-StandardOutput=journal
-StandardError=journal
-
-[Install]
-WantedBy=multi-user.target
-`, defaultInstallRoot, defaultCredentialsPath, defaultBinaryPath, defaultConfigPath)
-	return os.WriteFile(path, []byte(unit), 0o644)
 }
 
 func machineIDPtr(cfg *config.Config) *int {
@@ -1531,7 +1500,9 @@ func runConfigInit(args []string) error {
 		nodeType       string
 		machineID      int
 		kernelType     string
+		kernelSet      bool
 		healthPort     int
+		healthPortSet  bool
 		gomemlimit     string
 		gogc           int
 		installRoot    string
@@ -1595,7 +1566,7 @@ func runConfigInit(args []string) error {
 				return err
 			}
 			mode = v
-		case "--panel", "--panel-url", "-a", "--api":
+		case "--panel", "-a", "--api":
 			v, err := nextVal()
 			if err != nil {
 				return err
@@ -1633,6 +1604,7 @@ func runConfigInit(args []string) error {
 				return err
 			}
 			kernelType = v
+			kernelSet = true
 		case "--health-port":
 			raw, err := nextVal()
 			if err != nil {
@@ -1643,6 +1615,7 @@ func runConfigInit(args []string) error {
 				return fmt.Errorf("invalid --health-port: %w", err)
 			}
 			healthPort = v
+			healthPortSet = true
 		case "--gomemlimit":
 			v, err := nextVal()
 			if err != nil {
@@ -1808,6 +1781,13 @@ func runConfigInit(args []string) error {
 			deduped = append(deduped, existing)
 		}
 		instances = deduped
+	} else {
+		if !healthPortSet && inst.HealthPort == 0 && root.Config.HealthPort > 0 {
+			inst.HealthPort = root.Config.HealthPort
+		}
+		if !kernelSet && root.Config.Kernel.Type != "" {
+			inst.Kernel.Type = root.Config.Kernel.Type
+		}
 	}
 
 	// Merge: replace if same ID exists, otherwise append.

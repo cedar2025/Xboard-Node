@@ -119,7 +119,7 @@ func TestConfigInitRejectsInvalidTokenBeforeWrites(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	err := runConfigInit([]string{"--mode", "node", "--panel-url", "https://example.com", "--node-id", "1", "--token", "bad\ntoken", "--config", paths[0], "--output", paths[0], "--credentials-in", paths[1], "--credentials-out", paths[1], "--meta", paths[2]})
+	err := runConfigInit([]string{"--mode", "node", "--panel", "https://example.com", "--node-id", "1", "--token", "bad\ntoken", "--config", paths[0], "--output", paths[0], "--credentials-in", paths[1], "--credentials-out", paths[1], "--meta", paths[2]})
 	if err == nil {
 		t.Fatal("accepted multiline token")
 	}
@@ -143,36 +143,23 @@ func requireBash(t *testing.T) string {
 	return bash
 }
 
-// TestInstallerHealthPortUsesStagedCLI 验证升级读取新解析器的零端口。
-func TestInstallerHealthPortUsesStagedCLI(t *testing.T) {
-	bash := requireBash(t)
-	script, err := os.ReadFile(filepath.Join("..", "..", "install.sh"))
+// TestBindAddRestartsService 验证 bind add-node 调用 config init 后重启服务，由外部脚本负责服务文件初始化。
+func TestBindAddRestartsService(t *testing.T) {
+	var actions []string
+	err := runBindAddWith(
+		"node",
+		[]string{"--panel", "https://panel.example.com", "--token", "tok", "--node-id", "1"},
+		func([]string) error { actions = append(actions, "init"); return nil },
+		func(action string, _ ...string) error {
+			actions = append(actions, action)
+			return nil
+		},
+	)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("runBindAddWith: %v", err)
 	}
-	text := strings.ReplaceAll(string(script), "\r\n", "\n")
-	start := strings.Index(text, "load_health_port_from_config() {")
-	if start < 0 {
-		t.Fatal("health port function missing")
-	}
-	end := strings.Index(text[start:], "\n}\n")
-	if end < 0 {
-		t.Fatal("health port function incomplete")
-	}
-	function := text[start : start+end+2]
-	testScript := function + `
-log_error() { printf '%s\n' "$1" >&2; }
-TMP_DIR="$1/staged"
-CLI_PATH="$1/old"
-HEALTH_PORT=65530
-HEALTH_ENABLED=1
-load_health_port_from_config "$1/config"
-[ "$HEALTH_PORT" = 0 ] && [ "$HEALTH_ENABLED" = 0 ]
-`
-	// 使用临时桩模拟旧版本无输出及新版本输出零。
-	command := exec.Command(bash, "-c", `d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; mkdir "$d/staged"; touch "$d/config"; printf '#!/bin/sh\nexit 0\n' > "$d/old"; printf '#!/bin/sh\nprintf "0\\n"\n' > "$d/staged/xbctl"; chmod +x "$d/old" "$d/staged/xbctl"; bash -c "$1" _ "$d"`, "_", testScript)
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("%v: %s", err, output)
+	if !reflect.DeepEqual(actions, []string{"init", "restart"}) {
+		t.Fatalf("actions = %v, want [init restart]", actions)
 	}
 }
 
@@ -195,39 +182,36 @@ func TestInstallShParseArgsInlineEquals(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := strings.ReplaceAll(string(script), "\r\n", "\n")
-	start := strings.Index(text, "parse_args() {")
-	if start < 0 {
-		t.Fatal("parse_args function missing")
-	}
-	end := strings.Index(text[start:], "\n}\n")
-	if end < 0 {
-		t.Fatal("parse_args function incomplete")
-	}
-	function := text[start : start+end+2]
+	parseArgsFn := extractBashFunc(t, text, "parse_args")
 	testScript := `log_error() { printf 'LOG_ERROR: %s\n' "$1" >&2; }
 usage() { :; }
-` + function + `
+` + parseArgsFn + `
 ACTION="install"
-parse_args --mode=machine --panel=https://panel.test --token=sec123 --machine-id=42 --kernel=xray --health-port=8080 --gomemlimit=512MiB --gogc=100
+KERNEL_TYPE="singbox"
+HEALTH_PORT=65530
+RELEASE_VERSION="latest"
+VERSION_SET=0
+BINARY_SOURCE=""
+BINARY_EXPLICIT=0
+CLI_BINARY_SOURCE=""
+CLI_EXPLICIT=0
+BINARIES_ONLY=0
+parse_args --kernel=xray --health-port=8080 --version=v3.0.0 --binary=/tmp/node --xbctl-binary=/tmp/xbctl --binaries-only
 [ "$ACTION" = "install" ] || exit 1
-[ "$MODE" = "machine" ] || exit 2
-[ "$PANEL_URL" = "https://panel.test" ] || exit 3
-[ "$TOKEN" = "sec123" ] || exit 4
-[ "$MACHINE_ID" = "42" ] || exit 5
-[ "$KERNEL_TYPE" = "xray" ] || exit 6
-[ "$HEALTH_PORT" = "8080" ] || exit 7
-[ "$RUNTIME_GOMEMLIMIT" = "512MiB" ] || exit 8
-[ "$RUNTIME_GOGC" = "100" ] || exit 9
+[ "$KERNEL_TYPE" = "xray" ] || exit 2
+[ "$HEALTH_PORT" = "8080" ] || exit 3
+[ "$RELEASE_VERSION" = "v3.0.0" ] || exit 4
+[ "$VERSION_SET" -eq 1 ] || exit 5
+[ "$BINARY_SOURCE" = "/tmp/node" ] || exit 6
+[ "$BINARY_EXPLICIT" -eq 1 ] || exit 7
+[ "$CLI_BINARY_SOURCE" = "/tmp/xbctl" ] || exit 8
+[ "$CLI_EXPLICIT" -eq 1 ] || exit 9
+[ "$BINARIES_ONLY" -eq 1 ] || exit 10
 
 ACTION="install"
-parse_args --mode=node --panel=https://panel.node --token=tok456 --node-id=99 --node-type=vmess --kernel=sing-box
-[ "$ACTION" = "install" ] || exit 10
-[ "$MODE" = "node" ] || exit 11
-[ "$PANEL_URL" = "https://panel.node" ] || exit 12
-[ "$TOKEN" = "tok456" ] || exit 13
-[ "$NODE_ID" = "99" ] || exit 14
-[ "$NODE_TYPE" = "vmess" ] || exit 15
-[ "$KERNEL_TYPE" = "singbox" ] || exit 16
+parse_args --kernel=sing-box --health-port=0
+[ "$KERNEL_TYPE" = "singbox" ] || exit 11
+[ "$HEALTH_PORT" = "0" ] || exit 12
 `
 	command := exec.Command(bash, "-s")
 	command.Stdin = strings.NewReader(testScript)
@@ -261,21 +245,24 @@ func TestInstallShParseArgsValidation(t *testing.T) {
 	parseArgsFn := extractBashFunc(t, text, "parse_args")
 
 	badCases := [][]string{
-		{"--token"},
-		{"--mode"},
-		{"--panel"},
-		{"--node-id"},
-		{"--machine-id"},
+		{"--kernel"},
+		{"--health-port"},
+		{"--health-port", "-1"},
+		{"--kernel", "invalid"},
+		{"--version"},
+		{"--binary"},
+		{"--xbctl-binary"},
 		{"--unknown-flag"},
+		{"--panel", "https://panel.example.com"},
+		{"--panel-url", "https://panel.example.com"},
 		{"-Z"},
+		{"upgrade"},
+		{"uninstall"},
+		{"status"},
 		{"install", "extra"},
-		{"upgrade", "extra"},
-		{"uninstall", "extra"},
-		{"status", "extra"},
 		{"help", "extra"},
-		{"install", "status"},
+		{"install", "help"},
 		{"bogus"},
-		{"--mode=node", "extra"},
 	}
 	for _, args := range badCases {
 		t.Run(strings.Join(args, "_"), func(t *testing.T) {
@@ -283,8 +270,8 @@ func TestInstallShParseArgsValidation(t *testing.T) {
 log_error() { printf 'LOG_ERROR: %s\n' "$1" >&2; }
 usage() { :; }
 ACTION="install"
-MODE=""
 KERNEL_TYPE="singbox"
+HEALTH_PORT=65530
 ` + parseArgsFn + "\nparse_args \"$@\"\n"
 			cmdArgs := append([]string{"-s", "--"}, args...)
 			command := exec.Command(bash, cmdArgs...)
@@ -296,8 +283,8 @@ KERNEL_TYPE="singbox"
 	}
 }
 
-// TestInstallShLogStderrAndWhitespaceToken 验证错误/警告日志输出到 stderr 且拒绝纯空白 token。
-func TestInstallShLogStderrAndWhitespaceToken(t *testing.T) {
+// TestInstallShLogStderrAndPureScope 验证日志重定向到 stderr 且脚本只负责二进制下载、配置及服务文件初始化。
+func TestInstallShLogStderrAndPureScope(t *testing.T) {
 	bash := requireBash(t)
 	script, err := os.ReadFile(filepath.Join("..", "..", "install.sh"))
 	if err != nil {
@@ -311,32 +298,36 @@ func TestInstallShLogStderrAndWhitespaceToken(t *testing.T) {
 	if !strings.Contains(text, `log_error() { echo -e "${RED}[ERROR]${NC} $1" >&2; }`) {
 		t.Fatal("log_error does not redirect to stderr")
 	}
+	parseArgsFn := extractBashFunc(t, text, "parse_args")
+	performInstallFn := extractBashFunc(t, text, "perform_install")
+	initCfgFn := extractBashFunc(t, text, "init_config_files")
+	for _, forbidden := range []string{"service install", "--panel-url"} {
+		if strings.Contains(parseArgsFn+performInstallFn+initCfgFn, forbidden) {
+			t.Fatalf("install.sh executable functions must not contain %q", forbidden)
+		}
+	}
+	if strings.Contains(parseArgsFn, "--panel") {
+		t.Fatal("install.sh parse_args must not accept binding flag --panel")
+	}
+	svcGo, err := os.ReadFile("service.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"systemdServiceUnit", "openRCServiceScript", "runServiceInstall"} {
+		if strings.Contains(string(svcGo), forbidden) {
+			t.Fatalf("service.go must not contain %q", forbidden)
+		}
+	}
 
 	selectFn := extractBashFunc(t, text, "select_binary_source")
-	validateFn := extractBashFunc(t, text, "validate_install_request")
-
 	testScript := `set -Eeuo pipefail
 RED=''; YELLOW=''; NC=''
 log_warn()  { echo -e "${YELLOW}[WARN]${NC} $1" >&2; }
 log_error() { echo -e "${RED}[ERROR]${NC} $1" >&2; }
-` + selectFn + "\n" + validateFn + `
-# Verify log_error goes to stderr even inside $(select_binary_source)
+` + selectFn + `
 BINARY_SOURCE="/nonexistent/path/xboard-node"
 err_out=$( (out=$(select_binary_source)) 2>&1 >/dev/null || true )
 [[ "$err_out" == *"[ERROR] Binary source not found"* ]] || { echo "stderr missing: $err_out"; exit 1; }
-
-# Verify whitespace-only token is rejected
-PANEL_URL="https://panel.example.com"
-TOKEN="   	  "
-HEALTH_PORT=65530
-HEALTH_ENABLED=1
-KERNEL_TYPE="singbox"
-MODE="node"
-NODE_ID=1
-if (validate_install_request) >/dev/null 2>&1; then
-    echo "whitespace token should fail"
-    exit 2
-fi
 `
 	command := exec.Command(bash, "-s")
 	command.Stdin = strings.NewReader(testScript)
@@ -345,8 +336,8 @@ fi
 	}
 }
 
-// TestInstallShPerformInstallLoadsHealthPortAndSkipsDepsOnUninstall 验证 perform_install 加载健康端口及 uninstall/status 不安装依赖。
-func TestInstallShPerformInstallLoadsHealthPortAndSkipsDepsOnUninstall(t *testing.T) {
+// TestInstallShDefaultChecksExistenceAndInitializesMissing 验证 install.sh 默认检查二进制、配置与服务文件是否存在，缺失时下载或初始化，已存在则跳过。
+func TestInstallShDefaultChecksExistenceAndInitializesMissing(t *testing.T) {
 	bash := requireBash(t)
 	script, err := os.ReadFile(filepath.Join("..", "..", "install.sh"))
 	if err != nil {
@@ -354,34 +345,107 @@ func TestInstallShPerformInstallLoadsHealthPortAndSkipsDepsOnUninstall(t *testin
 	}
 	text := strings.ReplaceAll(string(script), "\r\n", "\n")
 
+	needBinFn := extractBashFunc(t, text, "need_binary_install")
+	initCfgFn := extractBashFunc(t, text, "init_config_files")
+	initSvcFn := extractBashFunc(t, text, "init_service_file")
 	performInstallFn := extractBashFunc(t, text, "perform_install")
-	stagedIdx := strings.Index(performInstallFn, "install_staged_files")
-	loadIdx := strings.Index(performInstallFn, `load_health_port_from_config "$CONFIG_FILE"`)
-	startIdx := strings.Index(performInstallFn, "start_service")
-	if stagedIdx < 0 || loadIdx < 0 || startIdx < 0 || !(stagedIdx < loadIdx && loadIdx < startIdx) {
-		t.Fatalf("perform_install must call load_health_port_from_config between install_staged_files and start_service:\n%s", performInstallFn)
-	}
-
+	parseArgsFn := extractBashFunc(t, text, "parse_args")
 	mainFn := extractBashFunc(t, text, "main")
+
 	testScript := `set -Eeuo pipefail
-ACTION="uninstall"
+root_dir=$(mktemp -d)
+trap 'rm -rf "$root_dir"' EXIT
+INSTALL_ROOT="$root_dir/etc"
+INSTALL_META="$INSTALL_ROOT/install-meta.json"
+CONFIG_FILE="$INSTALL_ROOT/config.yml"
+CREDENTIALS_FILE="$INSTALL_ROOT/credentials.env"
+BINARY_PATH="$root_dir/bin/xboard-node"
+CLI_PATH="$root_dir/bin/xbctl"
+SYSTEMD_SERVICE_PATH="$root_dir/systemd/xboard-node.service"
+OPENRC_SERVICE_PATH="$root_dir/openrc/xboard-node"
+OPENRC_LOG_PATH="/var/log/xboard-node.log"
+INIT_BACKEND=""
+mkdir -p "$root_dir/bin"
+
+reset_state() {
+	ACTION="install"
+	KERNEL_TYPE="singbox"
+	HEALTH_PORT=65530
+	RELEASE_VERSION="latest"
+	VERSION_SET=0
+	BINARY_SOURCE=""
+	BINARY_EXPLICIT=0
+	CLI_BINARY_SOURCE=""
+	CLI_EXPLICIT=0
+	BINARIES_ONLY=0
+	ARCH="amd64"
+	OS="debian"
+	TMP_DIR=""
+}
+
+STAGE_LOG=""
+SVC_CMDS=""
+MOCK_BACKEND="systemd"
+log_info() { :; }
+log_warn() { :; }
+log_step() { :; }
 log_error() { printf '%s\n' "$1" >&2; }
 usage() { :; }
-prompt_menu_if_empty() { :; }
-parse_args() { :; }
 check_root() { :; }
-ensure_systemd() { :; }
-detect_arch() { echo "detect_arch should not run for $ACTION" >&2; exit 10; }
-detect_os() { echo "detect_os should not run for $ACTION" >&2; exit 11; }
-install_dependencies() { echo "install_dependencies should not run for $ACTION" >&2; exit 12; }
-perform_uninstall() { echo "uninstalled"; }
-perform_status() { echo "status_ok"; }
-` + mainFn + `
-out=$(main)
-[ "$out" = "uninstalled" ] || exit 20
-ACTION="status"
-out=$( (main) )
-[ "$out" = "status_ok" ] || exit 21
+detect_arch() { ARCH="amd64"; }
+detect_init_backend() { INIT_BACKEND="$MOCK_BACKEND"; }
+systemctl() { SVC_CMDS="${SVC_CMDS}systemctl:$*;"; }
+rc-update() { SVC_CMDS="${SVC_CMDS}rc-update:$*;"; }
+stage_artifact() {
+	STAGE_LOG="${STAGE_LOG}$1,"
+	printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP_DIR/$1"
+	chmod +x "$TMP_DIR/$1"
+}
+` + needBinFn + "\n" + initCfgFn + "\n" + initSvcFn + "\n" + performInstallFn + "\n" + parseArgsFn + "\n" + mainFn + `
+
+# 1) Fresh install with no args (systemd): installs binaries, initializes config & systemd unit (enables, does not start).
+reset_state
+main
+[ "$STAGE_LOG" = "xboard-node,xbctl," ] || { echo "fresh stage=$STAGE_LOG"; exit 1; }
+[ -x "$BINARY_PATH" ] && [ -x "$CLI_PATH" ] || { echo "binaries missing"; exit 2; }
+[ -f "$CONFIG_FILE" ] && [ -f "$CREDENTIALS_FILE" ] && [ -f "$INSTALL_META" ] || { echo "config missing"; exit 3; }
+[ -f "$SYSTEMD_SERVICE_PATH" ] || { echo "systemd unit missing"; exit 4; }
+grep -q "ExecStart=${BINARY_PATH} -c ${CONFIG_FILE}" "$SYSTEMD_SERVICE_PATH" || { echo "bad ExecStart"; exit 5; }
+[ "$SVC_CMDS" = "systemctl:daemon-reload;systemctl:enable xboard-node.service;" ] || { echo "unexpected svc cmds: $SVC_CMDS"; exit 6; }
+
+# 2) Second run with no args: skips binaries, config, and existing service file.
+STAGE_LOG=""
+SVC_CMDS=""
+printf 'custom-keep\n' > "$CONFIG_FILE"
+printf 'unit-keep\n' > "$SYSTEMD_SERVICE_PATH"
+reset_state
+main
+[ -z "$STAGE_LOG" ] || { echo "expected no stage when binaries exist, got $STAGE_LOG"; exit 7; }
+[ -z "$SVC_CMDS" ] || { echo "expected no svc cmds when unit exists, got $SVC_CMDS"; exit 8; }
+grep -qx 'custom-keep' "$CONFIG_FILE" || { echo "existing config overwritten"; exit 9; }
+grep -qx 'unit-keep' "$SYSTEMD_SERVICE_PATH" || { echo "existing unit overwritten"; exit 10; }
+
+# 3) Missing config + OpenRC service file: skips binary install, initializes missing config & OpenRC script.
+rm -f "$CONFIG_FILE" "$CREDENTIALS_FILE" "$INSTALL_META"
+MOCK_BACKEND="openrc"
+STAGE_LOG=""
+SVC_CMDS=""
+reset_state
+main --kernel xray --health-port 0
+[ -z "$STAGE_LOG" ] || { echo "expected no binary stage when binaries exist, got $STAGE_LOG"; exit 11; }
+grep -q "type: xray" "$CONFIG_FILE" || { echo "xray kernel not written"; exit 12; }
+grep -q "health_port: 0" "$CONFIG_FILE" || { echo "health_port 0 not written"; exit 13; }
+[ -x "$OPENRC_SERVICE_PATH" ] || { echo "openrc script missing or not executable"; exit 14; }
+grep -q "supervisor=supervise-daemon" "$OPENRC_SERVICE_PATH" || { echo "missing supervise-daemon"; exit 15; }
+[ "$SVC_CMDS" = "rc-update:add xboard-node default;" ] || { echo "unexpected openrc cmds: $SVC_CMDS"; exit 16; }
+
+# 4) Explicit --version forces binary download and --binaries-only skips config/service init.
+STAGE_LOG=""
+SVC_CMDS=""
+reset_state
+main --version v3.0.0 --binaries-only
+[ "$STAGE_LOG" = "xboard-node,xbctl," ] || { echo "expected forced download, got $STAGE_LOG"; exit 17; }
+[ -z "$SVC_CMDS" ] || { echo "binaries-only should not run svc cmds"; exit 18; }
 `
 	command := exec.Command(bash, "-s")
 	command.Stdin = strings.NewReader(testScript)
@@ -533,7 +597,7 @@ func TestRunConfigInitClearsHealthPortWhenReplacingNonFirstInstance(t *testing.T
 		"--credentials-out", credPath,
 		"--meta", metaPath,
 		"--mode", "node",
-		"--panel-url", "https://a.example.com",
+		"--panel", "https://a.example.com",
 		"--token", "tok1",
 		"--node-id", "1",
 		"--health-port", "65530",
@@ -550,7 +614,7 @@ func TestRunConfigInitClearsHealthPortWhenReplacingNonFirstInstance(t *testing.T
 			"--credentials-out", credPath,
 			"--meta", metaPath,
 			"--mode", "node",
-			"--panel-url", "https://b.example.com",
+			"--panel", "https://b.example.com",
 			"--token", tok,
 			"--node-id", "2",
 			"--health-port", "65530",
@@ -585,28 +649,82 @@ func TestRunConfigInitClearsHealthPortWhenReplacingNonFirstInstance(t *testing.T
 	}
 }
 
-func TestPanelAndPanelURLAliasesUnified(t *testing.T) {
+func TestPanelFlagAcceptedAndPanelURLRejected(t *testing.T) {
 	dir := t.TempDir()
-	for i, flag := range []string{"--panel", "--panel-url"} {
-		cfgPath := filepath.Join(dir, fmt.Sprintf("cfg-%d.yml", i))
-		credPath := filepath.Join(dir, fmt.Sprintf("cred-%d.env", i))
-		metaPath := filepath.Join(dir, fmt.Sprintf("meta-%d.json", i))
-		if err := runConfigInit([]string{
-			"--output", cfgPath,
-			"--credentials-out", credPath,
-			"--meta", metaPath,
-			"--mode", "node",
-			flag, "https://panel.example.com",
-			"--token", "tok",
-			"--node-id", "1",
-		}); err != nil {
-			t.Fatalf("runConfigInit with %s failed: %v", flag, err)
-		}
-		if gotPanel, gotID, err := parseRemoveNodeArgs([]string{flag, "https://panel.example.com", "--node-id", "1"}); err != nil || gotPanel != "https://panel.example.com" || gotID != 1 {
-			t.Fatalf("parseRemoveNodeArgs(%s) = (%q, %d, %v)", flag, gotPanel, gotID, err)
-		}
-		if gotPanel, gotID, err := parseRemoveMachineArgs([]string{flag, "https://panel.example.com", "--machine-id", "2"}); err != nil || gotPanel != "https://panel.example.com" || gotID != 2 {
-			t.Fatalf("parseRemoveMachineArgs(%s) = (%q, %d, %v)", flag, gotPanel, gotID, err)
-		}
+	cfgPath := filepath.Join(dir, "cfg.yml")
+	credPath := filepath.Join(dir, "cred.env")
+	metaPath := filepath.Join(dir, "meta.json")
+
+	if err := runConfigInit([]string{
+		"--output", cfgPath,
+		"--credentials-out", credPath,
+		"--meta", metaPath,
+		"--mode", "node",
+		"--panel", "https://panel.example.com",
+		"--token", "tok",
+		"--node-id", "1",
+	}); err != nil {
+		t.Fatalf("runConfigInit with --panel failed: %v", err)
+	}
+	if err := runConfigInit([]string{
+		"--output", cfgPath,
+		"--credentials-out", credPath,
+		"--meta", metaPath,
+		"--mode", "node",
+		"--panel-url", "https://panel.example.com",
+		"--token", "tok",
+		"--node-id", "1",
+	}); err == nil {
+		t.Fatal("expected runConfigInit to reject --panel-url")
+	}
+
+	if gotPanel, gotID, err := parseRemoveNodeArgs([]string{"--panel", "https://panel.example.com", "--node-id", "1"}); err != nil || gotPanel != "https://panel.example.com" || gotID != 1 {
+		t.Fatalf("parseRemoveNodeArgs(--panel) = (%q, %d, %v)", gotPanel, gotID, err)
+	}
+	if _, _, err := parseRemoveNodeArgs([]string{"--panel-url", "https://panel.example.com", "--node-id", "1"}); err == nil {
+		t.Fatal("expected parseRemoveNodeArgs to reject --panel-url")
+	}
+
+	if gotPanel, gotID, err := parseRemoveMachineArgs([]string{"--panel", "https://panel.example.com", "--machine-id", "2"}); err != nil || gotPanel != "https://panel.example.com" || gotID != 2 {
+		t.Fatalf("parseRemoveMachineArgs(--panel) = (%q, %d, %v)", gotPanel, gotID, err)
+	}
+	if _, _, err := parseRemoveMachineArgs([]string{"--panel-url", "https://panel.example.com", "--machine-id", "2"}); err == nil {
+		t.Fatal("expected parseRemoveMachineArgs to reject --panel-url")
+	}
+}
+
+func TestConfigInitInheritsInitializedDefaults(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.yml")
+	credPath := filepath.Join(dir, "credentials.env")
+	metaPath := filepath.Join(dir, "install-meta.json")
+
+	if err := os.WriteFile(cfgPath, []byte("log:\n  level: info\n  output: stdout\nkernel:\n  type: xray\n  log_level: warn\nhealth_port: 65530\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(credPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runConfigInit([]string{
+		"--mode", "node",
+		"--panel", "https://panel.example.com",
+		"--token", "tok1",
+		"--node-id", "7",
+		"--config", cfgPath,
+		"--output", cfgPath,
+		"--credentials-in", credPath,
+		"--credentials-out", credPath,
+		"--meta", metaPath,
+		"--install-root", dir,
+	}); err != nil {
+		t.Fatalf("runConfigInit: %v", err)
+	}
+	root, err := loadWritableRootConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("loadWritableRootConfig: %v", err)
+	}
+	if len(root.Instances) != 1 || root.Instances[0].HealthPort != 65530 || root.Instances[0].Kernel.Type != "xray" {
+		t.Fatalf("unexpected bound instance: %+v", root.Instances)
 	}
 }

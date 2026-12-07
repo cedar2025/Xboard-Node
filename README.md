@@ -34,35 +34,37 @@ apk add --no-cache bash curl ca-certificates
 
 Alpine 还需要 OpenRC 已实际运行，且可用 `rc-service`、`rc-update` 和 `supervise-daemon`；普通容器通常没有运行 init。下文命令使用 `sudo`，root 用户应去掉 `sudo`。
 
-### 2. 下载安装脚本
+### 2. 一键安装与初始化
+
+执行以下命令，默认检查 `/usr/local/bin/{xboard-node,xbctl}`、`/etc/xboard-node/{config.yml,credentials.env,install-meta.json}` 及 systemd / OpenRC 服务文件是否存在，缺失时自动下载或初始化（已存在则跳过不覆盖）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/coder6380/Xboard-Node/fix-dev/install.sh -o install.sh
+sudo bash <(curl -fsSL https://raw.githubusercontent.com/coder6380/Xboard-Node/fix-dev/install.sh)
 ```
 
-建议先检查下载的脚本，再执行。脚本来自 `fix-dev` 分支，但默认下载最新正式 Release 的二进制；两者可能不属于同一版本。使用 Alpine 等新功能时，请确认所选 Release 已包含对应支持，也可用 `--version` 指定已发布版本。
+脚本来自 `fix-dev` 分支，默认下载最新正式 Release 的二进制；如需传参（例如 `--kernel xray`、`--health-port 0`、`--version v3.0.0` 或 `--help`），直接追加在末尾即可：
 
-### 3. 选择部署模式
+```bash
+sudo bash <(curl -fsSL https://raw.githubusercontent.com/coder6380/Xboard-Node/fix-dev/install.sh) --version v3.0.0
+```
+
+### 3. 绑定面板并启动服务
+
+初始化完成后，使用 `xbctl` 绑定节点或机器并启动服务：
 
 **节点模式：**使用面板 server token 和节点 ID。
 
 ```bash
-sudo bash install.sh --mode node --panel https://panel.example.com --token TOKEN --node-id 1
+sudo xbctl bind add-node --panel https://panel.example.com --token TOKEN --node-id 1
 ```
 
 **机器模式：**使用机器 token 和机器 ID。
 
 ```bash
-sudo bash install.sh --mode machine --panel https://panel.example.com --token MACHINE_TOKEN --machine-id 1
+sudo xbctl bind add-machine --panel https://panel.example.com --token MACHINE_TOKEN --machine-id 1
 ```
 
-安装器默认使用 `singbox`，可通过 `--kernel xray` 切换；`--version v3.0.0` 可选择指定 Release。健康检查端口默认为 `65530`，使用 `--health-port 0` 可禁用。其他选项请运行：
-
-```bash
-bash install.sh help
-```
-
-重复安装会合并或替换相应实例配置，请先备份已有配置和凭据。
+重复绑定会合并或替换相应实例配置，请先备份已有配置和凭据。
 
 ### 4. 检查运行状态
 
@@ -108,7 +110,7 @@ docker run -d --name xboard-node --restart=always --network=host \
 
 安装器生成 `/etc/xboard-node/config.yml`，并将凭据保存在 `/etc/xboard-node/credentials.env`。配置及备份均可能包含敏感信息；更改前请备份并限制访问权限。配置格式见 [config.yml.example](config.yml.example)：支持传统单节点格式和 `instances` 多实例格式，实例配置可覆盖顶层默认值。环境变量会覆盖文件配置；多实例环境下覆盖可能影响每个实例。
 
-添加节点或机器绑定（同时兼容 `--panel-url` 别名）：
+添加节点或机器绑定：
 
 ```bash
 sudo xbctl bind add-node --panel https://panel.example.com --token TOKEN --node-id 2
@@ -177,7 +179,7 @@ systemd 日志由 journal 管理。OpenRC 日志保存在 `/var/log/xboard-node.
 
 ## 升级与卸载
 
-升级前建议先备份配置、凭据和数据。日常在线升级推荐直接使用 `xbctl`（内置版本校验、失败回滚、重启服务及元信息更新）：
+升级前建议先备份配置、凭据和数据。升级和卸载统一由 `xbctl` 完成（内置版本校验、失败回滚、重启服务及元信息更新）：
 
 ```bash
 sudo xbctl upgrade
@@ -185,16 +187,6 @@ sudo xbctl upgrade
 
 ```bash
 sudo xbctl upgrade --version v3.0.0
-```
-
-也可以通过下载的安装脚本执行升级；在线升级会自动委托给 `xbctl upgrade`，若通过 `--binary` / `--xbctl-binary` 传入本地二进制（或本机未安装 `xbctl`），则会使用脚本替换二进制、更新服务文件并检查健康状态：
-
-```bash
-sudo bash install.sh upgrade
-```
-
-```bash
-sudo bash install.sh upgrade --version v3.0.0
 ```
 
 卸载默认保留 `/etc/xboard-node` 中的配置与凭据，并要求确认：
@@ -209,7 +201,7 @@ sudo xbctl uninstall
 sudo xbctl uninstall --purge --yes
 ```
 
-OpenRC 日志文件不会由卸载命令自动删除；请按需要自行处理。也可通过下载的 `install.sh uninstall` 执行卸载。
+OpenRC 日志文件不会由卸载命令自动删除；请按需要自行处理。
 
 ## 故障排查
 
