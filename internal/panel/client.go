@@ -385,7 +385,13 @@ func (c *Client) ResetETags() {
 
 // GetMachineNodes fetches the list of active nodes bound to this machine.
 func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
-	resp, err := c.doRequest("POST", "/api/v2/server/machine/nodes", nil, "")
+	return c.GetMachineNodesContext(context.Background())
+}
+
+// GetMachineNodesContext fetches the list of active nodes bound to this machine
+// honoring ctx cancellation.
+func (c *Client) GetMachineNodesContext(ctx context.Context) (*MachineNodesResponse, error) {
+	resp, err := c.doRequestContext(ctx, "POST", "/api/v2/server/machine/nodes", nil, "")
 	if err != nil {
 		return nil, fmt.Errorf("get machine nodes: %w", err)
 	}
@@ -406,6 +412,13 @@ func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
 // ReportMachineStatus sends machine-level load metrics to the panel.
 // netIn/netOut are bytes/sec; negative values mean "unavailable" (first sample).
 func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64) error {
+	return c.ReportMachineStatusContext(context.Background(), cpu, mem, swap, disk, netIn, netOut)
+}
+
+// ReportMachineStatusContext sends machine-level load metrics to the panel
+// honoring ctx cancellation.
+// netIn/netOut are bytes/sec; negative values mean "unavailable" (first sample).
+func (c *Client) ReportMachineStatusContext(ctx context.Context, cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64) error {
 	payload := map[string]interface{}{
 		"cpu":  cpu,
 		"mem":  map[string]interface{}{"total": mem[0], "used": mem[1]},
@@ -415,7 +428,7 @@ func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, net
 	if netIn >= 0 && netOut >= 0 {
 		payload["net"] = map[string]interface{}{"in_speed": netIn, "out_speed": netOut}
 	}
-	return c.postJSON("/api/v2/server/machine/status", payload)
+	return c.postJSONContext(ctx, "/api/v2/server/machine/status", payload)
 }
 
 // injectAuth writes authentication fields into a payload map.
@@ -454,6 +467,10 @@ func (c *Client) authQuery() url.Values {
 
 // postJSON marshals a map payload (with auth fields injected) and POSTs it.
 func (c *Client) postJSON(path string, payload map[string]interface{}) error {
+	return c.postJSONContext(context.Background(), path, payload)
+}
+
+func (c *Client) postJSONContext(ctx context.Context, path string, payload map[string]interface{}) error {
 	c.injectAuth(payload)
 
 	body, err := json.Marshal(payload)
@@ -461,7 +478,7 @@ func (c *Client) postJSON(path string, payload map[string]interface{}) error {
 		return fmt.Errorf("marshal: %w", err)
 	}
 
-	resp, err := c.doRequest("POST", path, body, "")
+	resp, err := c.doRequestContext(ctx, "POST", path, body, "")
 	if err != nil {
 		return fmt.Errorf("post %s: %w", path, err)
 	}

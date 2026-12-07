@@ -3,12 +3,14 @@ package panel
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -251,7 +253,11 @@ func TestWSClient_CancelBlockedRead(t *testing.T) {
 			defer cancel()
 			done := make(chan struct{})
 			go func() { ws.Run(ctx); close(done) }()
-			<-ready
+			select {
+			case <-ready:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for ws server accept")
+			}
 			if authenticated {
 				select {
 				case <-status:
@@ -460,5 +466,107 @@ func TestWSClient_UserDeltaEvent(t *testing.T) {
 	}
 	if len(received[0].DeltaUsers) != 1 || received[0].DeltaUsers[0].ID != 42 {
 		t.Errorf("unexpected DeltaUsers: %+v", received[0].DeltaUsers)
+	}
+}
+
+func TestWSDecodeDuplicateNumericUserID(t *testing.T) {
+	_, err := decodeDeviceUsers(map[string]interface{}{"1": []interface{}{}, "01": []interface{}{}})
+	if err == nil || !strings.Contains(err.Error(), "duplicate user ID") {
+		t.Fatalf("expected duplicate user ID error, got %v", err)
+	}
+}
+
+func TestWSRetryDeduplicatesDisconnect(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) <= 2 {
+			http.Error(w, "retry", http.StatusServiceUnavailable)
+			return
+		}
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.WriteJSON(wsMessage{Event: "auth.success"})
+		var msg wsMessage
+		_ = conn.ReadJSON(&msg)
+	}))
+	defer server.Close()
+	statuses := make(chan bool, 8)
+	client := NewWSClient("ws"+strings.TrimPrefix(server.URL, "http"), "token", 1, WSClientConfig{BackoffInitial: time.Millisecond, BackoffMax: 2 * time.Millisecond}, nil, func(s WSStatusChange) { statuses <- s.Connected }, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { client.Run(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	for _, want := range []bool{false, true} {
+		select {
+		case got := <-statuses:
+			if got != want {
+				t.Fatalf("status = %v, want %v", got, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for retry status")
+		}
+	}
+	if attempts.Load() < 3 {
+		t.Fatalf("attempts = %d, want >= 3", attempts.Load())
+	}
+}
+
+func TestWSRawConcurrentSend(t *testing.T) {
+	const count = 12
+	received := make(chan wsMessage, count)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if conn.WriteJSON(wsMessage{Event: "auth.success"}) != nil {
+			return
+		}
+		for i := 0; i < count; i++ {
+			var msg wsMessage
+			if conn.ReadJSON(&msg) != nil {
+				return
+			}
+			received <- msg
+		}
+	}))
+	defer server.Close()
+	client := NewWSClient("ws"+strings.TrimPrefix(server.URL, "http"), "token", 1, WSClientConfig{}, nil, nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- client.connect(ctx) }()
+	defer func() { cancel(); <-done }()
+	deadline := time.After(2 * time.Second)
+	for client.writeCh.Load() == nil {
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for writeCh")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < count; i++ {
+		wg.Add(1)
+		go func(i int) { defer wg.Done(); client.SendRaw("custom", json.RawMessage(fmt.Sprintf(`{"id":%d}`, i))) }(i)
+	}
+	wg.Wait()
+	seen := make(map[int]bool)
+	for i := 0; i < count; i++ {
+		select {
+		case msg := <-received:
+			var data struct {
+				ID int `json:"id"`
+			}
+			if err := json.Unmarshal(msg.Data, &data); err != nil || msg.Event != "custom" || seen[data.ID] {
+				t.Fatalf("unexpected msg: %+v, err: %v", msg, err)
+			}
+			seen[data.ID] = true
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for raw msg")
+		}
 	}
 }

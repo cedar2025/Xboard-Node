@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -56,5 +58,50 @@ func TestExpandNodesDeepCopiesDNSEnv(t *testing.T) {
 	}
 	if nodes[1].Cert.DNSEnv["CF_Token"] != "original_token" {
 		t.Fatalf("sibling DNSEnv was modified: %v", nodes[1].Cert.DNSEnv["CF_Token"])
+	}
+}
+
+func TestValidateStandaloneRejectsMachineMode(t *testing.T) {
+	cfg := &Config{
+		Kernel: KernelConfig{Type: "singbox"},
+		Machine: &MachineConfig{
+			MachineID: 42,
+			Token:     "machine-token",
+		},
+		Standalone: &StandaloneConfig{
+			Enabled: true,
+			Node:    StandaloneNodeConfig{Protocol: "vless", ServerPort: 8443},
+			Users:   []StandaloneUser{{ID: 1, UUID: "11111111-1111-1111-1111-111111111111"}},
+		},
+	}
+	err := cfg.validateStandalone()
+	if err == nil {
+		t.Fatal("expected validateStandalone to reject machine mode")
+	}
+	if !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	path := filepath.Join(t.TempDir(), "config.yml")
+	yamlContent := `
+machine:
+  machine_id: 42
+  token: "machine-token"
+standalone:
+  enabled: true
+  node:
+    protocol: "vless"
+    server_port: 8443
+  users:
+    - id: 1
+      uuid: "11111111-1111-1111-1111-111111111111"
+kernel:
+  type: singbox
+`
+	if err := os.WriteFile(path, []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("expected Load to reject standalone+machine, got: %v", err)
 	}
 }

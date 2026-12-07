@@ -50,6 +50,7 @@ func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
 var singboxUnsupportedTransports = map[string]bool{
 	"xhttp":     true,
 	"splithttp": true,
+	"h3":        true,
 }
 
 // xrayUnsupportedTransports lists transport types removed from xray-core.
@@ -63,6 +64,9 @@ var xrayUnsupportedTransports = map[string]bool{
 func validateTransportKernel(network, kernelType string) error {
 	net := strings.ToLower(strings.TrimSpace(network))
 	k := strings.ToLower(strings.TrimSpace(kernelType))
+	if singboxUnsupportedTransports[net] && xrayUnsupportedTransports[net] {
+		return fmt.Errorf("transport %q is not supported by either sing-box or xray kernel", net)
+	}
 	if (k == "singbox" || k == "sing-box") && singboxUnsupportedTransports[net] {
 		return fmt.Errorf("transport %q is not supported by sing-box kernel; use xray kernel instead", net)
 	}
@@ -79,10 +83,10 @@ func validateTransportKernel(network, kernelType string) error {
 func ResolveKernelForTransport(network, configuredKernel string) string {
 	net := strings.ToLower(strings.TrimSpace(network))
 	k := strings.ToLower(strings.TrimSpace(configuredKernel))
-	if (k == "singbox" || k == "sing-box") && singboxUnsupportedTransports[net] {
+	if (k == "singbox" || k == "sing-box") && singboxUnsupportedTransports[net] && !xrayUnsupportedTransports[net] {
 		return "xray"
 	}
-	if (k == "xray" || k == "xray-core") && xrayUnsupportedTransports[net] {
+	if (k == "xray" || k == "xray-core") && xrayUnsupportedTransports[net] && !singboxUnsupportedTransports[net] {
 		return "singbox"
 	}
 	return configuredKernel

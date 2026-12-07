@@ -13,14 +13,19 @@ const openRCLog = "/var/log/xboard-node.log"
 
 // serviceBackend 根据正在运行的初始化系统选择服务管理器。
 func serviceBackend() (string, error) {
-	if info, err := os.Stat("/run/systemd/system"); err == nil && info.IsDir() {
-		if _, err := exec.LookPath("systemctl"); err == nil {
+	return serviceBackendWith(os.Stat, exec.LookPath)
+}
+
+// serviceBackendWith 使用注入的文件检查和命令查找选择服务管理器。
+func serviceBackendWith(stat func(string) (os.FileInfo, error), lookPath func(string) (string, error)) (string, error) {
+	if info, err := stat("/run/systemd/system"); err == nil && info.IsDir() {
+		if _, err := lookPath("systemctl"); err == nil {
 			return "systemd", nil
 		}
 	}
-	if info, err := os.Stat("/run/openrc/softlevel"); err == nil && !info.IsDir() {
-		if _, err := exec.LookPath("rc-service"); err == nil {
-			if _, err := exec.LookPath("rc-update"); err == nil {
+	if info, err := stat("/run/openrc/softlevel"); err == nil && !info.IsDir() {
+		if _, err := lookPath("rc-service"); err == nil {
+			if _, err := lookPath("rc-update"); err == nil {
 				return "openrc", nil
 			}
 		}
@@ -87,7 +92,12 @@ func serviceCommand(backend, action string, args []string) (string, []string, er
 
 // manageService 执行服务操作，非 root 用户使用 sudo。
 func manageService(action string, args ...string) error {
-	backend, err := serviceBackend()
+	return manageServiceWith(serviceBackend, os.Geteuid, runCommand, action, args...)
+}
+
+// manageServiceWith 注入系统依赖，测试时无需执行实际服务命令。
+func manageServiceWith(backendFunc func() (string, error), geteuid func() int, run func(string, ...string) error, action string, args ...string) error {
+	backend, err := backendFunc()
 	if err != nil {
 		return err
 	}
@@ -95,11 +105,11 @@ func manageService(action string, args ...string) error {
 	if err != nil || name == "" {
 		return err
 	}
-	if os.Geteuid() != 0 {
+	if geteuid() != 0 {
 		command = append([]string{name}, command...)
 		name = "sudo"
 	}
-	return runCommand(name, command...)
+	return run(name, command...)
 }
 
 // credentialEnvironment 将凭据作为数据解析，拒绝无效键及多行注入。
@@ -162,7 +172,12 @@ func mergeEnv(base, override []string) []string {
 
 // startManagedProcess 读取凭据并以原样环境启动主程序。
 func startManagedProcess() error {
-	data, err := os.ReadFile(defaultCredentialsPath)
+	return startManagedProcessWith(os.ReadFile, os.Environ, execManagedProcess)
+}
+
+// startManagedProcessWith 注入凭据读取和进程启动操作，避免测试替换当前进程。
+func startManagedProcessWith(readFile func(string) ([]byte, error), environ func() []string, execute func(string, []string, []string) error) error {
+	data, err := readFile(defaultCredentialsPath)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -170,5 +185,5 @@ func startManagedProcess() error {
 	if err != nil {
 		return err
 	}
-	return execManagedProcess(defaultBinaryPath, []string{defaultBinaryPath, "-c", defaultConfigPath}, mergeEnv(os.Environ(), credentials))
+	return execute(defaultBinaryPath, []string{defaultBinaryPath, "-c", defaultConfigPath}, mergeEnv(environ(), credentials))
 }

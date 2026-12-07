@@ -532,7 +532,7 @@ func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel
 			tlsSettings["serverName"] = serverName
 		}
 		if nc.TLSSettings != nil {
-			if sn, ok := nc.TLSSettings["server_name"]; ok && sn != "" {
+			if sn, ok := nc.TLSSettings["server_name"]; ok && sn != nil && sn != "" {
 				tlsSettings["serverName"] = sn
 			}
 			if alpn, ok := nc.TLSSettings["alpn"]; ok && alpn != nil {
@@ -603,8 +603,10 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
 					}
 				}
 			}
-			if v, ok := nc.NetworkSettings["host"]; ok {
-				headers["Host"] = v
+			if v, ok := nc.NetworkSettings["host"]; ok && v != nil {
+				if hostStr := strings.TrimSpace(fmt.Sprintf("%v", v)); hostStr != "" {
+					headers["Host"] = hostStr
+				}
 			}
 			if len(headers) > 0 {
 				wsSettings["headers"] = headers
@@ -615,9 +617,9 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
 	case "grpc":
 		grpcSettings := M{}
 		if nc.NetworkSettings != nil {
-			if v, ok := nc.NetworkSettings["serviceName"]; ok {
+			if v, ok := nc.NetworkSettings["serviceName"]; ok && v != nil {
 				grpcSettings["serviceName"] = v
-			} else if v, ok := nc.NetworkSettings["service_name"]; ok {
+			} else if v, ok := nc.NetworkSettings["service_name"]; ok && v != nil {
 				grpcSettings["serviceName"] = v
 			}
 		}
@@ -680,8 +682,11 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
 			tlsSettings["serverName"] = serverName
 		}
 		if nc.TLSSettings != nil {
-			if sn, ok := nc.TLSSettings["server_name"]; ok && sn != "" {
+			if sn, ok := nc.TLSSettings["server_name"]; ok && sn != nil && sn != "" {
 				tlsSettings["serverName"] = sn
+			}
+			if alpn, ok := nc.TLSSettings["alpn"]; ok && alpn != nil {
+				tlsSettings["alpn"] = alpn
 			}
 			// ECH server-side: extract key from tls_settings.ech
 			if echKeys := extractECHServerKeys(nc.TLSSettings); echKeys != "" {
@@ -726,10 +731,10 @@ func buildRealitySettings(nc *model.NodeSpec) M {
 		return reality
 	}
 
-	if pk, ok := nc.TLSSettings["private_key"]; ok {
+	if pk, ok := nc.TLSSettings["private_key"]; ok && pk != nil {
 		reality["privateKey"] = pk
 	}
-	if sid, ok := nc.TLSSettings["short_id"]; ok {
+	if sid, ok := nc.TLSSettings["short_id"]; ok && sid != nil {
 		switch v := sid.(type) {
 		case string:
 			reality["shortIds"] = []string{v}
@@ -738,6 +743,9 @@ func buildRealitySettings(nc *model.NodeSpec) M {
 		case []interface{}:
 			ids := make([]string, 0, len(v))
 			for _, item := range v {
+				if item == nil {
+					continue
+				}
 				ids = append(ids, fmt.Sprintf("%v", item))
 			}
 			reality["shortIds"] = ids
@@ -745,13 +753,13 @@ func buildRealitySettings(nc *model.NodeSpec) M {
 	}
 
 	defaultPort := "443"
-	if sp, ok := nc.TLSSettings["server_port"]; ok {
+	if sp, ok := nc.TLSSettings["server_port"]; ok && sp != nil {
 		if portStr := strings.TrimSpace(fmt.Sprintf("%v", sp)); portStr != "" && portStr != "0" {
 			defaultPort = portStr
 		}
 	}
 
-	if dest, ok := nc.TLSSettings["dest"]; ok {
+	if dest, ok := nc.TLSSettings["dest"]; ok && dest != nil {
 		destStr := strings.TrimSpace(fmt.Sprintf("%v", dest))
 		if destStr != "" {
 			if _, _, err := net.SplitHostPort(destStr); err != nil {
@@ -760,7 +768,7 @@ func buildRealitySettings(nc *model.NodeSpec) M {
 			reality["dest"] = destStr
 		}
 	}
-	if sn, ok := nc.TLSSettings["server_name"]; ok {
+	if sn, ok := nc.TLSSettings["server_name"]; ok && sn != nil {
 		snStr := strings.TrimSpace(fmt.Sprintf("%v", sn))
 		if snStr != "" {
 			reality["serverNames"] = []string{snStr}

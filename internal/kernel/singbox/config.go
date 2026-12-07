@@ -1141,7 +1141,7 @@ func applyTransport(base M, nc *model.NodeSpec) {
 					}
 				}
 			}
-			if v, ok := nc.NetworkSettings["host"]; ok {
+			if v, ok := nc.NetworkSettings["host"]; ok && v != nil {
 				if hostStr := strings.TrimSpace(fmt.Sprintf("%v", v)); hostStr != "" {
 					if headers == nil {
 						headers = M{}
@@ -1161,9 +1161,9 @@ func applyTransport(base M, nc *model.NodeSpec) {
 				transport["early_data_header_name"] = v
 			}
 		case "grpc":
-			if v, ok := nc.NetworkSettings["serviceName"]; ok {
+			if v, ok := nc.NetworkSettings["serviceName"]; ok && v != nil {
 				transport["service_name"] = v
-			} else if v, ok := nc.NetworkSettings["service_name"]; ok {
+			} else if v, ok := nc.NetworkSettings["service_name"]; ok && v != nil {
 				transport["service_name"] = v
 			}
 		case "httpupgrade":
@@ -1205,10 +1205,10 @@ func buildTLSConfig(nc *model.NodeSpec, tc kernel.TLSCert) M {
 	}
 
 	if nc.TLSSettings != nil {
-		if sn, ok := nc.TLSSettings["server_name"]; ok && sn != "" {
+		if sn, ok := nc.TLSSettings["server_name"]; ok && sn != nil && sn != "" {
 			t["server_name"] = sn
 		}
-		if alpn, ok := nc.TLSSettings["alpn"]; ok {
+		if alpn, ok := nc.TLSSettings["alpn"]; ok && alpn != nil {
 			t["alpn"] = alpn
 		}
 		// ECH server-side: only key/key_path needed for inbound
@@ -1256,6 +1256,9 @@ func buildRealityConfig(nc *model.NodeSpec) M {
 	case []any:
 		ids := make([]string, 0, len(v))
 		for _, item := range v {
+			if item == nil {
+				continue
+			}
 			ids = append(ids, fmt.Sprintf("%v", item))
 		}
 		reality["short_id"] = ids

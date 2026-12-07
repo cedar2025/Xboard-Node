@@ -1,6 +1,7 @@
 package model
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -17,7 +18,8 @@ func TestResolveKernelForTransport(t *testing.T) {
 		{"h2", "xray-core", "singbox"},
 		{"http", "xray", "singbox"},
 		{"quic", "xray", "singbox"},
-		{"h3", "xray", "singbox"},
+		{"h3", "xray", "xray"},
+		{"h3", "singbox", "singbox"},
 		{"tcp", "singbox", "singbox"},
 		{"tcp", "xray", "xray"},
 		{"ws", "singbox", "singbox"},
@@ -56,5 +58,28 @@ func TestNormalizeKernelType(t *testing.T) {
 		if got != tt.want {
 			t.Errorf("normalizeKernelType(%q) = %q, want %q", tt.input, got, tt.want)
 		}
+	}
+}
+
+func TestValidateTransportKernel_H3RejectedByBoth(t *testing.T) {
+	for _, kernelType := range []string{"singbox", "xray"} {
+		err := validateTransportKernel("h3", kernelType)
+		if err == nil {
+			t.Fatalf("expected %s to reject h3 transport", kernelType)
+		}
+		if strings.Contains(err.Error(), "instead") {
+			t.Fatalf("error for %s should not suggest another unsupported kernel: %v", kernelType, err)
+		}
+	}
+}
+
+func TestValidateCustomOutbounds_RejectsExplicitNull(t *testing.T) {
+	outbounds := []OutboundConfig{{
+		Tag:      "proxy",
+		Protocol: "socks",
+		Settings: map[string]any{"server": nil, "server_port": 1080},
+	}}
+	if err := ValidateCustomOutbounds(outbounds); err == nil {
+		t.Fatal("expected explicit null setting value to be rejected")
 	}
 }

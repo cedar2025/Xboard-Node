@@ -404,9 +404,28 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, _ bool) bool 
 		d.limitedIPs[email] = ips
 	}
 
-	if ips[sourceIP] > 0 {
+	// Include any connections still open from before a DeviceLimit 0 -> >0 transition.
+	var unlimitedAlive map[string]bool
+	if v, ok := d.unlimitedIPs.Load(email); ok {
+		unlimitedAlive = v.(*ipCounter).aliveIPs()
+	}
+
+	if ips[sourceIP] > 0 || unlimitedAlive[sourceIP] {
 		ips[sourceIP]++
 		return false
+	}
+
+	localCount := len(ips)
+	for ip := range unlimitedAlive {
+		if ips[ip] == 0 {
+			localCount++
+		}
+	}
+
+	// Cannot evict active Xray connections locally, so reject unseen local IPs
+	// once local active IPs already reach the limit.
+	if localCount >= limit {
+		return true
 	}
 
 	var globalIPs map[string]struct{}
@@ -422,8 +441,11 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, _ bool) bool 
 			ips[sourceIP]++
 			return false
 		}
-		allIPs := make(map[string]struct{}, len(ips)+len(globalIPs))
+		allIPs := make(map[string]struct{}, localCount+len(globalIPs))
 		for ip := range ips {
+			allIPs[ip] = struct{}{}
+		}
+		for ip := range unlimitedAlive {
 			allIPs[ip] = struct{}{}
 		}
 		for ip := range globalIPs {
@@ -448,26 +470,8 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, _ bool) bool 
 		return true
 	}
 
-	if len(ips) < limit {
-		ips[sourceIP]++
-		return false
-	}
-
-	// Over limit — deterministic: allow lowest IPs lexicographically.
-	ipList := make([]string, 0, len(ips)+1)
-	for ip := range ips {
-		ipList = append(ipList, ip)
-	}
-	ipList = append(ipList, sourceIP)
-	sort.Strings(ipList)
-
-	for i := 0; i < limit && i < len(ipList); i++ {
-		if ipList[i] == sourceIP {
-			ips[sourceIP]++
-			return false
-		}
-	}
-	return true
+	ips[sourceIP]++
+	return false
 }
 
 // delConn decrements the IP refcount when a connection closes.

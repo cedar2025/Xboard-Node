@@ -17,10 +17,11 @@ type SpeedTrackerLogCallback func(msg string)
 // via GetLimiter to embed rate limiting in the same tracked connection
 // wrapper that does byte counting.
 type SpeedTracker struct {
-	limiter *Limiter
-	mu      sync.RWMutex
-	buckets map[int]*rate.Limiter // userID → shared rate limiter
-	uuidMap map[string]int        // UUID → userID
+	limiter     *Limiter
+	mu          sync.RWMutex
+	buckets     map[int]*rate.Limiter // userID → shared rate limiter
+	uuidMap     map[string]int        // UUID → userID
+	speedLimits map[int]int           // userID → speed limit (Mbps)
 
 	// Fast-path: when no users have a speed limit, GetLimiter returns nil
 	// immediately without any map lookup.
@@ -33,9 +34,10 @@ type SpeedTracker struct {
 // NewSpeedTracker creates a bucket manager for per-user bandwidth throttling.
 func NewSpeedTracker(l *Limiter) *SpeedTracker {
 	return &SpeedTracker{
-		limiter: l,
-		buckets: make(map[int]*rate.Limiter),
-		uuidMap: make(map[string]int),
+		limiter:     l,
+		buckets:     make(map[int]*rate.Limiter),
+		uuidMap:     make(map[string]int),
+		speedLimits: make(map[int]int),
 	}
 }
 
@@ -58,6 +60,7 @@ func (t *SpeedTracker) UpdateBuckets() {
 		defer t.mu.Unlock()
 
 		newUUIDMap := make(map[string]int, len(currentUsers))
+		newSpeedLimits := make(map[int]int, len(currentUsers))
 		activeIDs := make(map[int]struct{}, len(currentUsers))
 		anyLimit := false
 
@@ -68,6 +71,7 @@ func (t *SpeedTracker) UpdateBuckets() {
 			}
 			if user.SpeedLimit > 0 {
 				anyLimit = true
+				newSpeedLimits[user.ID] = user.SpeedLimit
 			}
 
 			// Update existing limiter if speed changed
@@ -93,6 +97,7 @@ func (t *SpeedTracker) UpdateBuckets() {
 		}
 
 		t.uuidMap = newUUIDMap
+		t.speedLimits = newSpeedLimits
 		t.hasLimits.Store(anyLimit)
 	}()
 
@@ -115,6 +120,10 @@ func (t *SpeedTracker) GetLimiter(user string) *rate.Limiter {
 		t.mu.RUnlock()
 		return lim
 	}
+	if t.speedLimits[uid] <= 0 {
+		t.mu.RUnlock()
+		return nil
+	}
 	t.mu.RUnlock()
 
 	// Get user info from limiter
@@ -132,7 +141,7 @@ func (t *SpeedTracker) GetLimiter(user string) *rate.Limiter {
 
 	t.mu.Lock()
 	// Double-check after acquiring write lock: user may have been removed or
-	// had their limit cleared concurrently by UpdateBuckets.
+	// had their limit cleared/updated concurrently by UpdateBuckets.
 	if currentUID, ok := t.uuidMap[user]; !ok || currentUID != uid {
 		t.mu.Unlock()
 		return nil
@@ -140,6 +149,15 @@ func (t *SpeedTracker) GetLimiter(user string) *rate.Limiter {
 	if existing, ok := t.buckets[uid]; ok {
 		t.mu.Unlock()
 		return existing
+	}
+	currentLimit := t.speedLimits[uid]
+	if currentLimit <= 0 {
+		t.mu.Unlock()
+		return nil
+	}
+	if currentLimit != u.SpeedLimit {
+		limit, burst := speedLimitToBytesAndBurst(currentLimit)
+		lim = rate.NewLimiter(limit, burst)
 	}
 	t.buckets[uid] = lim
 	t.hasLimits.Store(true)
@@ -164,8 +182,11 @@ func speedLimitToBytesAndBurst(speedLimitMbps int) (rate.Limit, int) {
 	if speedLimitMbps <= 0 {
 		return rate.Inf, 0
 	}
-	// Compute in 64-bit to prevent 32-bit signed integer overflow (e.g. 2500 Mbps * 1_000_000).
-	bytesPerSec := int64(speedLimitMbps) * 1_000_000 / 8
+	// 先约分并在乘法前检查上界，避免极大输入溢出为负速率。
+	bytesPerSec := int64(math.MaxInt64)
+	if int64(speedLimitMbps) <= math.MaxInt64/125_000 {
+		bytesPerSec = int64(speedLimitMbps) * 125_000
+	}
 	burst := bytesPerSec
 	if burst < 64*1024 {
 		burst = 64 * 1024

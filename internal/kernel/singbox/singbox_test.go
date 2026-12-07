@@ -5,10 +5,15 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/kernel"
+	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/sagernet/sing-box/adapter"
 	singM "github.com/sagernet/sing/common/metadata"
 	"golang.org/x/time/rate"
@@ -36,8 +41,6 @@ func TestSingBoxCapabilities(t *testing.T) {
 	}
 }
 
-
-
 type testConn struct {
 	closed bool
 	reads  [][]byte
@@ -60,11 +63,11 @@ func (c *testConn) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-func (c *testConn) Close() error { c.closed = true; return nil }
-func (c *testConn) LocalAddr() net.Addr { return &net.TCPAddr{} }
-func (c *testConn) RemoteAddr() net.Addr { return &net.TCPAddr{} }
-func (c *testConn) SetDeadline(time.Time) error { return nil }
-func (c *testConn) SetReadDeadline(time.Time) error { return nil }
+func (c *testConn) Close() error                     { c.closed = true; return nil }
+func (c *testConn) LocalAddr() net.Addr              { return &net.TCPAddr{} }
+func (c *testConn) RemoteAddr() net.Addr             { return &net.TCPAddr{} }
+func (c *testConn) SetDeadline(time.Time) error      { return nil }
+func (c *testConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *testConn) SetWriteDeadline(time.Time) error { return nil }
 
 func testInboundContext(uuid, ip string) adapter.InboundContext {
@@ -211,5 +214,126 @@ func TestConnTrackerRateLimitHonorsContextCancellation(t *testing.T) {
 	cancelWrite()
 	if n, err := writeTracked.Write([]byte("a")); !errors.Is(err, context.Canceled) || n != 0 {
 		t.Fatalf("second Write() = (%d, %v), want (0, context canceled)", n, err)
+	}
+}
+
+func freeTCPPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func TestSingBox_RejectsEmptyUsersAndStopsOnEmptyMutation(t *testing.T) {
+	s := New(config.KernelConfig{Type: "sing-box"})
+	nc := &model.NodeSpec{Protocol: "socks", ListenIP: "127.0.0.1", ServerPort: freeTCPPort(t)}
+	if err := s.Start(nc, nil, kernel.TLSCert{}); err == nil {
+		t.Fatal("expected Start with empty users to fail")
+	}
+
+	users := []model.UserSpec{{ID: 1, UUID: "11111111-1111-1111-1111-111111111111"}}
+	if err := s.Start(nc, users, kernel.TLSCert{}); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	defer s.Stop()
+
+	if err := s.Reload(nc, nil, kernel.TLSCert{}); err == nil {
+		t.Fatal("expected Reload with empty users to fail")
+	}
+	if !s.IsRunning() {
+		t.Fatal("expected kernel to remain running after rejected Reload")
+	}
+
+	// RemoveUsers removing last user must stop kernel instead of exposing open proxy.
+	if removed, err := s.RemoveUsers(users); err != nil || removed != 1 {
+		t.Fatalf("RemoveUsers() = (%d, %v), want (1, nil)", removed, err)
+	}
+	if s.IsRunning() {
+		t.Fatal("expected kernel to stop after RemoveUsers leaves 0 users")
+	}
+
+	// Restart and verify UpdateUsers(nil) also stops the kernel.
+	nc.ServerPort = freeTCPPort(t)
+	if err := s.Start(nc, users, kernel.TLSCert{}); err != nil {
+		t.Fatalf("second Start() error = %v", err)
+	}
+	if _, _, err := s.UpdateUsers(nil); err != nil {
+		t.Fatalf("UpdateUsers(nil) error = %v", err)
+	}
+	if s.IsRunning() {
+		t.Fatal("expected kernel to stop after UpdateUsers(nil)")
+	}
+}
+
+func TestSingBox_AddUsersRejectsChangedUUID(t *testing.T) {
+	s := New(config.KernelConfig{Type: "sing-box"})
+	nc := &model.NodeSpec{Protocol: "socks", ListenIP: "127.0.0.1", ServerPort: freeTCPPort(t)}
+	users := []model.UserSpec{{ID: 1, UUID: "11111111-1111-1111-1111-111111111111"}}
+	if err := s.Start(nc, users, kernel.TLSCert{}); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	defer s.Stop()
+
+	added, err := s.AddUsers([]model.UserSpec{{ID: 1, UUID: "22222222-2222-2222-2222-222222222222"}})
+	if err == nil || !strings.Contains(err.Error(), "UUID changed") || added != 0 {
+		t.Fatalf("AddUsers() = (%d, %v), want UUID changed error", added, err)
+	}
+}
+
+func TestSingBox_StartCreatesCacheFileParentDir(t *testing.T) {
+	cacheDir := filepath.Join(t.TempDir(), "nested", "cache")
+	cachePath := filepath.Join(cacheDir, "cache.db")
+	if err := ensureCacheFileDirectory(true, cachePath); err != nil {
+		t.Fatalf("create cache_file parent directory: %v", err)
+	}
+	if info, err := os.Stat(cacheDir); err != nil || !info.IsDir() {
+		t.Fatalf("expected cache directory %q to be created, err=%v", cacheDir, err)
+	}
+	if err := ensureCacheFileDirectory(false, filepath.Join(t.TempDir(), "disabled", "cache.db")); err != nil {
+		t.Fatalf("disabled cache should not create directory: %v", err)
+	}
+	if err := ensureCacheFileDirectory(true, ""); err != nil {
+		t.Fatalf("empty cache path should be ignored: %v", err)
+	}
+}
+
+func TestSingBox_AddAndRemoveUsersUpdatesConnTrackerUserMap(t *testing.T) {
+	s := New(config.KernelConfig{Type: "sing-box"})
+	nc := &model.NodeSpec{Protocol: "socks", ListenIP: "127.0.0.1", ServerPort: freeTCPPort(t)}
+	u1 := model.UserSpec{ID: 1, UUID: "11111111-1111-1111-1111-111111111111"}
+	u2 := model.UserSpec{ID: 2, UUID: "22222222-2222-2222-2222-222222222222"}
+	u3 := model.UserSpec{ID: 3, UUID: "33333333-3333-3333-3333-333333333333"}
+
+	if err := s.Start(nc, []model.UserSpec{u1}, kernel.TLSCert{}); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	defer s.Stop()
+
+	if added, err := s.AddUsers([]model.UserSpec{u2}); err != nil || added != 1 {
+		t.Fatalf("AddUsers(u2) = (%d, %v), want (1, nil)", added, err)
+	}
+	if _, uid, us := s.connTracker.resolveUser(u2.UUID); uid != 2 || us == nil {
+		t.Fatalf("after AddUsers, resolveUser(u2) = (uid=%d, us=%v), want uid=2", uid, us)
+	}
+
+	if added, removed, err := s.UpdateUsers([]model.UserSpec{u1, u3}); err != nil || added != 1 || removed != 1 {
+		t.Fatalf("UpdateUsers([u1,u3]) = (%d, %d, %v), want (1, 1, nil)", added, removed, err)
+	}
+	if _, uid, us := s.connTracker.resolveUser(u3.UUID); uid != 3 || us == nil {
+		t.Fatalf("after UpdateUsers, resolveUser(u3) = (uid=%d, us=%v), want uid=3", uid, us)
+	}
+	if _, uid, _ := s.connTracker.resolveUser(u2.UUID); uid != 0 {
+		t.Fatalf("after UpdateUsers removed u2, resolveUser(u2) uid = %d, want 0", uid)
+	}
+
+	if removed, err := s.RemoveUsers([]model.UserSpec{u3}); err != nil || removed != 1 {
+		t.Fatalf("RemoveUsers(u3) = (%d, %v), want (1, nil)", removed, err)
+	}
+	if _, uid, _ := s.connTracker.resolveUser(u3.UUID); uid != 0 {
+		t.Fatalf("after RemoveUsers(u3), resolveUser(u3) uid = %d, want 0", uid)
 	}
 }

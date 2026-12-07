@@ -22,7 +22,7 @@ func NeedsGeoIP(routes []model.RouteRule) bool {
 // 参数 rules 是最终生成的路由规则；返回值依次表示是否需要 geoip 和 geosite 数据库。
 func NeedsXrayGeoData(rules []map[string]any) (needIP, needSite bool) {
 	for _, rule := range rules {
-		for _, field := range []string{"ip", "source"} {
+		for _, field := range []string{"ip", "source", "sourceIP"} {
 			if hasGeoPrefix(rule[field], "geoip:") {
 				needIP = true
 			}

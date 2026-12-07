@@ -36,6 +36,8 @@ type Service struct {
 	limiter      *limiter.Limiter
 	speedTracker *limiter.SpeedTracker
 	cert         *cert.Manager
+	// certRenewed 为当前实例提供可替换的续期通知，nil 时使用证书管理器。
+	certRenewed func() bool
 
 	lastConfig *model.NodeSpec
 	lastUsers  []model.UserSpec
@@ -169,7 +171,7 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	l := limiter.New()
 	st := limiter.NewSpeedTracker(l)
 	tr := tracker.New()
-	tr.SetTrackInterval(cfg.Node.TrackInterval)
+	tr.SetTrackInterval(effectiveTrackInterval(cfg.Node.TrackInterval))
 
 	return &Service{
 		cfg:              cfg,
@@ -201,10 +203,7 @@ func (s *Service) Run(ctx context.Context) error {
 	defer s.kernel.Stop()
 
 	// Set up tickers with positive floors to avoid panicking on invalid or zero intervals.
-	trackSec := s.cfg.Node.TrackInterval
-	if trackSec < 10 {
-		trackSec = 10
-	}
+	trackSec := effectiveTrackInterval(s.cfg.Node.TrackInterval)
 	trackTicker := time.NewTicker(time.Duration(trackSec) * time.Second)
 
 	pushSec := s.pushInterval
@@ -356,6 +355,7 @@ func (s *Service) initialSetup(ctx context.Context) error {
 	if _, err := s.applyRemoteOverrides(ctx, bootstrap.Config); err != nil {
 		nlog.Core().Warn("initial remote overrides failed, will retry", "error", err)
 		s.lastConfigHash = ""
+		s.invalidatePollCache()
 	}
 	if !s.startKernel(bootstrap.Config, bootstrap.Users) {
 		return fmt.Errorf("start kernel")
@@ -509,6 +509,7 @@ func (s *Service) wsMetrics() map[string]interface{} {
 func (s *Service) handleWSStatus(ctx context.Context, status controlplane.StatusChange) {
 	if status.NeedsResync {
 		s.requestWSResync(ctx, "drop_detected")
+		return
 	}
 	if status.Connected {
 		s.metricsMu.Lock()
@@ -720,7 +721,11 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 // polling so WS-connected and standalone modes reload renewed certs, and
 // retries if a kernel reload fails.
 func (s *Service) checkCertRenewal(ctx context.Context) {
-	if s.cert.CertRenewed() {
+	renewed := s.certRenewed
+	if renewed == nil {
+		renewed = s.cert.CertRenewed
+	}
+	if renewed() {
 		nlog.Core().Info("certificate renewed, scheduling kernel reload")
 		s.certReloadPending = true
 	}
@@ -732,7 +737,7 @@ func (s *Service) checkCertRenewal(ctx context.Context) {
 		return
 	}
 	s.applyChanges(ctx, true, false)
-	if !s.kernelStateUnknown && s.lastConfigHash != "" {
+	if !s.kernelStateUnknown {
 		s.certReloadPending = false
 	}
 }
@@ -817,6 +822,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	// was in flight; keep wsResyncPending armed so reconciliation can retry cleanly.
 	if result.stateVersion != s.stateVersion {
 		nlog.Core().Debug("discarding stale REST poll superseded by newer WS event")
+		s.invalidatePollCache()
 		return
 	}
 	// 即使单独更新部分成功，也重新获取完整快照，让后续轮询校准状态。
@@ -874,8 +880,8 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	}
 
 	if configChanged {
-		s.applyChanges(ctx, true, false)
-		if s.lastConfigHash == "" && usersPrepared {
+		applied := s.applyChanges(ctx, true, false)
+		if !applied && usersPrepared {
 			// 仅恢复服务侧缓存；失败的内核操作可能已经部分生效。
 			s.restoreUserState(prevUsers, prevUserHash)
 		}
@@ -1005,7 +1011,11 @@ func (s *Service) applyUserUpdate(ctx context.Context, users []model.UserSpec, n
 		// socks/http inbound running with an empty user list disables auth and
 		// exposes an open proxy.
 		if s.kernel.IsRunning() || s.kernelStateUnknown {
+			s.trackAndEnforce(ctx)
 			s.kernel.Stop()
+		}
+		if s.tracker != nil {
+			s.tracker.Process(nil, nil, 0)
 		}
 		s.appliedState.Config = nil
 		s.appliedState.Users = nil
@@ -1115,7 +1125,11 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		filtered := subtractUsers(s.lastUsers, matched)
 		if len(filtered) == 0 {
 			if s.kernel.IsRunning() || s.kernelStateUnknown {
+				s.trackAndEnforce(ctx)
 				s.kernel.Stop()
+			}
+			if s.tracker != nil {
+				s.tracker.Process(nil, nil, 0)
 			}
 			s.appliedState.Config = nil
 			s.appliedState.Users = nil
@@ -1203,57 +1217,73 @@ func subtractUsers(base, delta []model.UserSpec) []model.UserSpec {
 
 // applyChanges applies config changes to the kernel. User-only changes are
 // handled by applyUserUpdate/applyUserDelta directly via the atomic user API.
-func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged bool) {
+// Returns true if the kernel update (or zero-user stop) succeeded, or false if
+// startKernel failed.
+func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged bool) bool {
 	if !configChanged {
-		return
+		return true
 	}
 
 	if s.lastConfig == nil || len(s.lastUsers) == 0 {
 		if len(s.lastUsers) == 0 {
-			s.kernel.Stop()
+			if s.kernel.IsRunning() || s.kernelStateUnknown {
+				s.trackAndEnforce(ctx)
+				s.kernel.Stop()
+			}
+			if s.tracker != nil {
+				s.tracker.Process(nil, nil, 0)
+			}
 			s.appliedState.Config = nil
 			s.appliedState.Users = nil
 			s.kernelStateUnknown = false
+			return true
 		}
-		return
+		return false
 	}
 
 	if s.kernelStateUnknown {
 		if !s.startKernel(s.lastConfig, s.lastUsers) {
 			s.lastConfigHash = ""
 			s.invalidatePollCache()
+			return false
 		}
-		return
+		return true
 	}
 
 	// If config changed, delegate to kernel.Reload. The kernel implementation
 	// decides whether to hot-swap users, reconstruct inbounds, or restart itself.
 	if configChanged && s.kernel.IsRunning() {
+		s.trackAndEnforce(ctx)
 		if err := s.kernel.Reload(s.lastConfig, s.lastUsers, s.cert.TLSCert()); err != nil {
 			nlog.Core().Warn(fmt.Sprintf("reload failed, restarting: %v", err))
 			// 未成功应用的配置不能参与去重，否则相同配置无法重试。
 			if !s.startKernel(s.lastConfig, s.lastUsers) {
 				s.lastConfigHash = ""
 				s.invalidatePollCache()
+				return false
 			}
-		} else {
-			s.appliedState.Config = s.lastConfig
-			s.appliedState.Users = s.lastUsers
-			s.kernelStateUnknown = false
-			if s.nodeLog != nil {
-				s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
-			}
+			return true
 		}
+		s.appliedState.Config = s.lastConfig
+		s.appliedState.Users = s.lastUsers
+		s.kernelStateUnknown = false
+		if s.nodeLog != nil {
+			s.nodeLog.Info(fmt.Sprintf("config updated, %d users", len(s.lastUsers)))
+		}
+		return true
 	} else if !s.kernel.IsRunning() {
 		if !s.startKernel(s.lastConfig, s.lastUsers) {
 			s.lastConfigHash = ""
 			s.invalidatePollCache()
+			return false
 		}
+		return true
 	}
+	return true
 }
 
 func (s *Service) trackAndEnforce(ctx context.Context) {
-	if !s.kernel.IsRunning() {
+	if s.tracker == nil || !s.kernel.IsRunning() {
 		return
 	}
 
@@ -1268,9 +1298,9 @@ func (s *Service) trackAndEnforce(ctx context.Context) {
 	// Only log stats if there's actual traffic or connections
 	if connCount > 0 || len(traffic) > 0 {
 		if s.nodeLog != nil {
-			s.nodeLog.Debug(fmt.Sprintf("tracker: %d conns, %d users online", connCount, len(traffic)))
+			s.nodeLog.Debug(fmt.Sprintf("tracker: %d conns, %d users online", connCount, len(aliveIPs)))
 		} else {
-			nlog.TrackerStats(connCount, len(traffic))
+			nlog.TrackerStats(connCount, len(aliveIPs))
 		}
 	}
 }
@@ -1608,6 +1638,13 @@ func containsString(items []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func effectiveTrackInterval(sec int) int {
+	if sec < 10 {
+		return 10
+	}
+	return sec
 }
 
 func stringValue(v any) string {

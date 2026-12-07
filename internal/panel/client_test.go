@@ -1,11 +1,14 @@
 package panel
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
 )
@@ -366,5 +369,110 @@ func TestCertConfigModeFallbackInDecodeWeakRaw(t *testing.T) {
 	}
 	if cfg.CertConfig == nil || cfg.CertConfig.CertMode != "dns" {
 		t.Fatalf("expected CertMode=dns from mode fallback, got %+v", cfg.CertConfig)
+	}
+}
+
+func TestGetMachineNodesContext_SuccessAndCancel(t *testing.T) {
+	stopHandler := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/server/machine/nodes" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		if r.URL.Query().Get("block") == "1" {
+			select {
+			case <-r.Context().Done():
+			case <-stopHandler:
+			}
+			return
+		}
+		json.NewEncoder(w).Encode(MachineNodesResponse{
+			Nodes: []MachineNode{{ID: 10, Type: "vless", Name: "n1"}},
+		})
+	}))
+	defer ts.Close()
+	defer close(stopHandler)
+
+	client := NewClient(config.PanelConfig{
+		URL:       ts.URL,
+		Token:     "tok",
+		MachineID: 5,
+	})
+
+	resp, err := client.GetMachineNodesContext(context.Background())
+	if err != nil {
+		t.Fatalf("GetMachineNodesContext: %v", err)
+	}
+	if len(resp.Nodes) != 1 || resp.Nodes[0].ID != 10 {
+		t.Fatalf("unexpected nodes: %+v", resp.Nodes)
+	}
+
+	// Cancelled context must abort immediately without waiting for HTTP client timeout.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	_, err = client.GetMachineNodesContext(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("cancelled GetMachineNodesContext took too long: %v", time.Since(start))
+	}
+}
+
+func TestReportMachineStatusContext_SuccessAndCancel(t *testing.T) {
+	handlerReady := make(chan struct{})
+	stopHandler := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/server/machine/status" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		select {
+		case <-handlerReady:
+			select {
+			case <-r.Context().Done():
+			case <-stopHandler:
+			}
+			return
+		default:
+			close(handlerReady)
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer ts.Close()
+	defer close(stopHandler)
+
+	client := NewClient(config.PanelConfig{
+		URL:       ts.URL,
+		Token:     "tok",
+		MachineID: 5,
+	})
+
+	if err := client.ReportMachineStatusContext(
+		context.Background(),
+		12.5,
+		[2]uint64{1000, 500},
+		[2]uint64{200, 100},
+		[2]uint64{5000, 2500},
+		1024, 2048,
+	); err != nil {
+		t.Fatalf("ReportMachineStatusContext: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := client.ReportMachineStatusContext(
+		ctx,
+		12.5,
+		[2]uint64{1000, 500},
+		[2]uint64{200, 100},
+		[2]uint64{5000, 2500},
+		1024, 2048,
+	)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("cancelled ReportMachineStatusContext took too long: %v", time.Since(start))
 	}
 }

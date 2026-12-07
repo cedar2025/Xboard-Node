@@ -247,3 +247,67 @@ func TestNodeMailboxResetAndSyncUsersPreventsResurrection(t *testing.T) {
 		}
 	}
 }
+
+// Regression: ResetUserBaseline must invalidate hasFullUserState even when dirtyUsers is true,
+// while preserving the buffered snapshot for DrainIfReady.
+func TestNodeMailboxResetUserBaselineWhileDirtyUsers(t *testing.T) {
+	t.Run("drain then delta requires reconcile", func(t *testing.T) {
+		mb := NewNodeMailbox()
+		mb.MarkReady()
+
+		mb.Apply(Event{Type: EventSyncUsers, Users: []model.UserSpec{{ID: 1, UUID: "u1"}}})
+		// Disconnect happens before DrainIfReady runs (dirtyUsers == true).
+		mb.ResetUserBaseline()
+
+		// Buffered full snapshot is still drained once, but baseline stays invalidated.
+		st := mb.DrainIfReady()
+		if !st.HasUsers || len(st.Users) != 1 || st.Users[0].ID != 1 {
+			t.Fatalf("expected buffered snapshot to drain, got %+v", st)
+		}
+
+		// Subsequent delta before fresh EventSyncUsers / SyncUsers must request reconcile.
+		mb.Apply(Event{
+			Type:        EventSyncUserDelta,
+			DeltaAction: "add",
+			DeltaUsers:  []model.UserSpec{{ID: 2, UUID: "u2"}},
+		})
+		st = mb.DrainIfReady()
+		if !st.NeedsReconcile || st.HasUsers {
+			t.Fatalf("expected NeedsReconcile without mutating stale users, got %+v", st)
+		}
+
+		// Fresh SyncUsers restores baseline so deltas apply cleanly again.
+		mb.SyncUsers([]model.UserSpec{{ID: 1, UUID: "u1"}, {ID: 3, UUID: "u3"}})
+		mb.Apply(Event{
+			Type:        EventSyncUserDelta,
+			DeltaAction: "add",
+			DeltaUsers:  []model.UserSpec{{ID: 4, UUID: "u4"}},
+		})
+		st = mb.DrainIfReady()
+		if st.NeedsReconcile || !st.HasUsers || len(st.Users) != 3 {
+			t.Fatalf("expected clean delta after SyncUsers, got %+v", st)
+		}
+	})
+
+	t.Run("delta before drain does not mutate buffered users", func(t *testing.T) {
+		mb := NewNodeMailbox()
+		mb.MarkReady()
+
+		mb.Apply(Event{Type: EventSyncUsers, Users: []model.UserSpec{{ID: 1, UUID: "u1"}}})
+		mb.ResetUserBaseline()
+
+		mb.Apply(Event{
+			Type:        EventSyncUserDelta,
+			DeltaAction: "add",
+			DeltaUsers:  []model.UserSpec{{ID: 2, UUID: "u2"}},
+		})
+
+		st := mb.DrainIfReady()
+		if !st.NeedsReconcile {
+			t.Fatalf("expected NeedsReconcile, got %+v", st)
+		}
+		if !st.HasUsers || len(st.Users) != 1 || st.Users[0].ID != 1 {
+			t.Fatalf("expected unmutated buffered snapshot [u1], got %+v", st)
+		}
+	})
+}

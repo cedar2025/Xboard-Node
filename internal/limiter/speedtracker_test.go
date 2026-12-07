@@ -1,6 +1,8 @@
 package limiter
 
 import (
+	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -192,7 +194,110 @@ func TestSpeedLimitLargeMbpsNoOverflow(t *testing.T) {
 		t.Fatalf("limit = %v, want %v", limit, expectedBps)
 	}
 	expectedBurst := expectedBps
+	// burst 使用 int，32 位平台需要限制在可表示的最大值。
+	if expectedBurst > int64(math.MaxInt) {
+		expectedBurst = int64(math.MaxInt)
+	}
 	if int64(burst) != expectedBurst {
 		t.Fatalf("burst = %v, want %v", burst, expectedBurst)
+	}
+}
+
+// Regression: GetLimiter racing with UpdateBuckets clearing or updating speed limits
+// must never insert a stale rate limiter after UpdateBuckets cleared/changed the limit.
+func TestSpeedTracker_GetLimiterConcurrentWithUpdateBuckets(t *testing.T) {
+	l := New()
+	st := NewSpeedTracker(l)
+
+	for round := 0; round < 50; round++ {
+		l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "u1", SpeedLimit: 10}})
+		st.UpdateBuckets()
+
+		var wg, ready sync.WaitGroup
+		start := make(chan struct{})
+		// 等待所有参与者就绪后同时释放，减少启动时序差异。
+		ready.Add(9)
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ready.Done()
+				<-start
+				for i := 0; i < 50; i++ {
+					_ = st.GetLimiter("u1")
+				}
+			}()
+		}
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ready.Done()
+			<-start
+			l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "u1", SpeedLimit: 20}})
+			st.UpdateBuckets()
+			l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "u1", SpeedLimit: 0}})
+			st.UpdateBuckets()
+		}()
+
+		ready.Wait()
+		close(start)
+		wg.Wait()
+
+		if st.HasLimits() {
+			t.Fatalf("round %d: HasLimits() = true after clearing limit", round)
+		}
+		if got := st.LimitedUserCount(); got != 0 {
+			t.Fatalf("round %d: LimitedUserCount() = %d, want 0 after clearing limit", round, got)
+		}
+		if lim := st.GetLimiter("u1"); lim != nil {
+			t.Fatalf("round %d: GetLimiter(u1) = %v, want nil after clearing limit", round, lim)
+		}
+	}
+
+	// Verify concurrent update from 10 -> 20 Mbps never leaves a stale 10 Mbps bucket.
+	for round := 0; round < 50; round++ {
+		l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "u1", SpeedLimit: 10}})
+		st.UpdateBuckets()
+
+		var wg, ready sync.WaitGroup
+		start := make(chan struct{})
+		// 等待所有参与者就绪后同时释放，减少启动时序差异。
+		ready.Add(9)
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ready.Done()
+				<-start
+				for i := 0; i < 50; i++ {
+					_ = st.GetLimiter("u1")
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ready.Done()
+			<-start
+			l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "u1", SpeedLimit: 20}})
+			st.UpdateBuckets()
+		}()
+
+		ready.Wait()
+		close(start)
+		wg.Wait()
+
+		lim := st.GetLimiter("u1")
+		if lim == nil {
+			t.Fatalf("round %d: expected non-nil limiter for 20 Mbps", round)
+		}
+		wantRate := rate.Limit(20 * 1_000_000 / 8)
+		if lim.Limit() != wantRate {
+			t.Fatalf("round %d: limiter rate = %v, want %v (stale rate leaked)", round, lim.Limit(), wantRate)
+		}
+		// Reset bucket between rounds so GetLimiter exercises the cold creation path.
+		l.UpdateUsers([]model.UserSpec{{ID: 1, UUID: "u1", SpeedLimit: 0}})
+		st.UpdateBuckets()
 	}
 }

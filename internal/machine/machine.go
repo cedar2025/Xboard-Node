@@ -53,6 +53,11 @@ type Orchestrator struct {
 
 	pullInterval time.Duration
 	pushInterval time.Duration
+
+	// runNode 允许测试替换节点运行过程，生产环境使用真实服务。
+	runNode func(context.Context, *service.Service) error
+	// newTicker 允许测试缩短周期，生产环境使用面板下发的间隔。
+	newTicker func(time.Duration) *time.Ticker
 }
 
 // New creates a machine orchestrator from the given config.
@@ -75,7 +80,7 @@ func New(cfg *config.Config) *Orchestrator {
 
 // Run is the main loop. It blocks until ctx is cancelled.
 func (o *Orchestrator) Run(ctx context.Context) error {
-	nodesResp, err := o.client.GetMachineNodes()
+	nodesResp, err := o.client.GetMachineNodesContext(ctx)
 	if err != nil {
 		return fmt.Errorf("initial node discovery: %w", err)
 	}
@@ -93,8 +98,12 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 		o.startNode(ctx, n)
 	}
 
-	discoveryTicker := time.NewTicker(o.pullInterval)
-	statusTicker := time.NewTicker(o.pushInterval)
+	newTicker := o.newTicker
+	if newTicker == nil {
+		newTicker = time.NewTicker
+	}
+	discoveryTicker := newTicker(o.pullInterval)
+	statusTicker := newTicker(o.pushInterval)
 	defer discoveryTicker.Stop()
 	defer statusTicker.Stop()
 
@@ -111,7 +120,7 @@ func (o *Orchestrator) Run(ctx context.Context) error {
 			o.rediscover(ctx)
 
 		case <-statusTicker.C:
-			o.reportMachineStatus()
+			o.reportMachineStatus(ctx)
 		}
 	}
 }
@@ -146,7 +155,7 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	// Pre-fetch node config to detect transport-based kernel requirements.
 	// If the transport (e.g. xhttp) is incompatible with the configured kernel
 	// (e.g. singbox), auto-switch to the required kernel for this node.
-	if cfgSnapshot, err := perNodeClient.GetConfig(); err == nil && cfgSnapshot != nil {
+	if cfgSnapshot, err := perNodeClient.GetConfigContext(nodeCtx); err == nil && cfgSnapshot != nil {
 		if resolved := model.ResolveKernelForTransport(cfgSnapshot.Network, nodeCfg.Kernel.Type); resolved != nodeCfg.Kernel.Type {
 			nlog.Core().Info(fmt.Sprintf("machine: auto-switching kernel for node %d (%s→%s, transport=%s)",
 				mn.ID, nodeCfg.Kernel.Type, resolved, cfgSnapshot.Network))
@@ -185,9 +194,13 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 	nlog.Core().Info(fmt.Sprintf("machine: starting node %d (%s/%s)",
 		mn.ID, mn.Type, mn.Name))
 
+	runNode := o.runNode
+	if runNode == nil {
+		runNode = func(ctx context.Context, svc *service.Service) error { return svc.Run(ctx) }
+	}
 	go func() {
 		defer o.finishNode(mn.ID, h)
-		if err := svc.Run(nodeCtx); err != nil {
+		if err := runNode(nodeCtx, svc); err != nil {
 			nlog.Core().Error("machine node exited with error",
 				"node_id", mn.ID, "error", err)
 		}
@@ -240,7 +253,7 @@ func (o *Orchestrator) rediscover(ctx context.Context) {
 		o.tryStartWS(ctx)
 	}
 
-	nodesResp, err := o.client.GetMachineNodes()
+	nodesResp, err := o.client.GetMachineNodesContext(ctx)
 	if err != nil {
 		nlog.Core().Warn("machine node discovery failed", "error", err)
 		return
@@ -271,9 +284,10 @@ func (o *Orchestrator) rediscover(ctx context.Context) {
 
 // ─── Machine status reporting ────────────────────────────────────────────
 
-func (o *Orchestrator) reportMachineStatus() {
+func (o *Orchestrator) reportMachineStatus(ctx context.Context) {
 	s := monitor.Collect()
-	if err := o.client.ReportMachineStatus(
+	if err := o.client.ReportMachineStatusContext(
+		ctx,
 		s.CPU,
 		[2]uint64{s.MemTotal, s.MemUsed},
 		[2]uint64{s.SwapTotal, s.SwapUsed},

@@ -684,3 +684,120 @@ func TestBuildRealitySettings_StringSliceAndBareDest(t *testing.T) {
 		t.Fatalf("dest = %v, want www.example.com:8443", r["dest"])
 	}
 }
+
+func TestNeedsXrayGeoData_SourceIP(t *testing.T) {
+	needIP, needSite := kernel.NeedsXrayGeoData([]map[string]any{
+		{"sourceIP": []string{"geoip:private"}},
+	})
+	if !needIP || needSite {
+		t.Fatalf("NeedsXrayGeoData(sourceIP) = (%v, %v), want (true, false)", needIP, needSite)
+	}
+}
+
+func TestBuildRealitySettings_IgnoresExplicitNull(t *testing.T) {
+	nc := &model.NodeSpec{
+		TLS: 2,
+		TLSSettings: map[string]any{
+			"private_key": nil,
+			"short_id":    []any{nil, "ab12"},
+			"server_port": nil,
+			"dest":        nil,
+			"server_name": nil,
+		},
+	}
+	r := buildRealitySettings(nc)
+	if _, ok := r["privateKey"]; ok {
+		t.Fatalf("expected privateKey to be omitted when nil, got %v", r["privateKey"])
+	}
+	if _, ok := r["dest"]; ok {
+		t.Fatalf("expected dest to be omitted when nil, got %v", r["dest"])
+	}
+	if _, ok := r["serverNames"]; ok {
+		t.Fatalf("expected serverNames to be omitted when nil, got %v", r["serverNames"])
+	}
+	sids, ok := r["shortIds"].([]string)
+	if !ok || len(sids) != 1 || sids[0] != "ab12" {
+		t.Fatalf("shortIds = %#v, want [ab12]", r["shortIds"])
+	}
+}
+
+func TestApplyStreamSettings_CopiesTLSSettingsALPN(t *testing.T) {
+	base := M{}
+	nc := &model.NodeSpec{
+		Protocol: "vless",
+		TLS:      1,
+		TLSSettings: map[string]any{
+			"server_name": "example.com",
+			"alpn":        []string{"h2", "http/1.1"},
+		},
+	}
+	applyStreamSettings(base, nc, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
+	ss := base["streamSettings"].(M)
+	tlsSettings := ss["tlsSettings"].(M)
+	alpn, ok := tlsSettings["alpn"].([]string)
+	if !ok || len(alpn) != 2 || alpn[0] != "h2" || alpn[1] != "http/1.1" {
+		t.Fatalf("tlsSettings[alpn] = %#v, want [h2 http/1.1]", tlsSettings["alpn"])
+	}
+}
+
+func TestApplyStreamSettings_WSAndGRPCIgnoresExplicitNull(t *testing.T) {
+	wsBase := M{}
+	applyStreamSettings(wsBase, &model.NodeSpec{
+		Protocol: "vmess",
+		Network:  "ws",
+		NetworkSettings: map[string]any{
+			"headers": map[string]any{"Host": "keep.example.com"},
+			"host":    nil,
+		},
+	}, kernel.TLSCert{})
+	wsHeaders := wsBase["streamSettings"].(M)["wsSettings"].(M)["headers"].(M)
+	if wsHeaders["Host"] != "keep.example.com" {
+		t.Fatalf("ws Host = %#v, want keep.example.com", wsHeaders["Host"])
+	}
+
+	grpcBase := M{}
+	applyStreamSettings(grpcBase, &model.NodeSpec{
+		Protocol: "vless",
+		Network:  "grpc",
+		NetworkSettings: map[string]any{
+			"serviceName":  nil,
+			"service_name": "fallback-svc",
+		},
+	}, kernel.TLSCert{})
+	grpcSettings := grpcBase["streamSettings"].(M)["grpcSettings"].(M)
+	if grpcSettings["serviceName"] != "fallback-svc" {
+		t.Fatalf("grpc serviceName = %#v, want fallback-svc", grpcSettings["serviceName"])
+	}
+}
+
+// TestInboundDefaultsAndOverrides 验证独立构建入口时的默认值及显式配置。
+func TestInboundDefaultsAndOverrides(t *testing.T) {
+	vless := buildVLESS(M{}, &model.NodeSpec{Decryption: "custom"}, nil, kernel.TLSCert{})
+	if got := vless["settings"].(M)["decryption"]; got != "custom" {
+		t.Fatalf("decryption = %v, want custom", got)
+	}
+
+	node := &model.NodeSpec{}
+	trojan := buildTrojan(M{}, node, nil, kernel.TLSCert{})
+	if got := trojan["streamSettings"].(M)["security"]; got != "tls" {
+		t.Fatalf("trojan security = %v, want tls", got)
+	}
+	if node.TLS != 0 {
+		t.Fatalf("trojan 修改了调用方 TLS: %d", node.TLS)
+	}
+
+	for name, inbound := range map[string]M{
+		"socks": buildSocks(M{}, nil),
+		"http":  buildHTTP(M{}, &model.NodeSpec{}, nil, kernel.TLSCert{}),
+	} {
+		stream := inbound["streamSettings"].(M)
+		if got := stream["sockopt"].(M)["reusePort"]; got != true {
+			t.Errorf("%s reusePort = %v, want true", name, got)
+		}
+	}
+	for _, level := range []string{"fatal", "panic"} {
+		if got := xrayLogLevel(level); got != "error" {
+			t.Errorf("xrayLogLevel(%q) = %q, want error", level, got)
+		}
+	}
+}

@@ -55,12 +55,18 @@ const sharedStorageSyncInterval = 30 * time.Second
 //  3. "file" (if both CertFile and KeyFile paths are provided)
 //  4. "none" (default)
 type Manager struct {
-	mu  sync.Mutex
-	cfg config.CertConfig
+	mu sync.Mutex
+	// persistMu serializes mat updates and disk persistence with acmeGen checks
+	// (lock order: persistMu -> mu).
+	persistMu sync.Mutex
+	cfg       config.CertConfig
 
 	// Atomic so the ACME renewal goroutine can swap without racing readers.
 	mat atomic.Pointer[certMaterial]
 
+	// acmeObtain 和 acmeManage 仅用于按实例替换 ACME 操作，未设置时使用生产实现。
+	acmeObtain      func(context.Context, *certmagic.Config, string) error
+	acmeManage      func(context.Context, *certmagic.Config, []string) error
 	magic           *certmagic.Config
 	acmeCache       *certmagic.Cache
 	acmeStorageRef  certmagic.Storage
@@ -97,8 +103,16 @@ func (m *Manager) storePEM(cert, key []byte) {
 // storePEMTo atomically swaps the in-memory cert material and persists to certDir
 // so that restarts can reload without re-generating or re-requesting.
 func (m *Manager) storePEMTo(certDir string, cert, key []byte) {
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
 	m.mat.Store(&certMaterial{certPEM: cert, keyPEM: key})
 	persistPEMTo(certDir, cert, key)
+}
+
+func (m *Manager) setMaterial(mat *certMaterial) {
+	m.persistMu.Lock()
+	m.mat.Store(mat)
+	m.persistMu.Unlock()
 }
 
 // persistPEMTo writes cert/key to cert_dir for restart recovery.
@@ -123,9 +137,24 @@ func persistPEMTo(dir string, cert, key []byte) {
 
 // atomicWriteFile writes data to a unique temp file and renames it into place,
 // preventing partial reads and concurrent temp-file collisions.
+// atomicFile 描述原子写入所需的临时文件操作。
+type atomicFile interface {
+	Name() string
+	Chmod(os.FileMode) error
+	Write([]byte) (int, error)
+	Close() error
+}
+
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
+	return atomicWriteFileWith(path, data, perm, func(dir, pattern string) (atomicFile, error) {
+		return os.CreateTemp(dir, pattern)
+	})
+}
+
+// atomicWriteFileWith 允许测试模拟临时文件错误，同时保留实际清理和重命名逻辑。
+func atomicWriteFileWith(path string, data []byte, perm os.FileMode, create func(string, string) (atomicFile, error)) error {
 	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".cert-*.tmp")
+	f, err := create(dir, ".cert-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -154,18 +183,37 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-// loadPersistedPEM loads previously persisted cert material from cert_dir.
-// Returns true if valid material was loaded.
-func (m *Manager) loadPersistedPEM(dir string) bool {
+func readPersistedPEMFiles(dir string) ([]byte, []byte, bool) {
 	if dir == "" {
-		return false
+		return nil, nil, false
 	}
 	certPEM, err := os.ReadFile(filepath.Join(dir, "cert.pem"))
 	if err != nil {
-		return false
+		return nil, nil, false
 	}
 	keyPEM, err := os.ReadFile(filepath.Join(dir, "key.pem"))
 	if err != nil {
+		return nil, nil, false
+	}
+	return certPEM, keyPEM, true
+}
+
+func readValidPersistedPEM(dir string) ([]byte, []byte, bool) {
+	certPEM, keyPEM, ok := readPersistedPEMFiles(dir)
+	if !ok {
+		return nil, nil, false
+	}
+	if err := validateKeyPair(certPEM, keyPEM); err != nil {
+		return nil, nil, false
+	}
+	return certPEM, keyPEM, true
+}
+
+// loadPersistedPEM loads previously persisted cert material from cert_dir.
+// Returns true if valid material was loaded.
+func (m *Manager) loadPersistedPEM(dir string) bool {
+	certPEM, keyPEM, ok := readPersistedPEMFiles(dir)
+	if !ok {
 		return false
 	}
 	if err := validateKeyPair(certPEM, keyPEM); err != nil {
@@ -173,7 +221,7 @@ func (m *Manager) loadPersistedPEM(dir string) bool {
 		return false
 	}
 	// Store in memory only (don't re-persist what we just read).
-	m.mat.Store(&certMaterial{certPEM: certPEM, keyPEM: keyPEM})
+	m.setMaterial(&certMaterial{certPEM: certPEM, keyPEM: keyPEM})
 	nlog.Core().Info("cert: loaded persisted certificate from disk", "dir", dir)
 	return true
 }
@@ -181,21 +229,14 @@ func (m *Manager) loadPersistedPEM(dir string) bool {
 // loadReusableSelfSignedPEM loads persisted cert material only when it is an
 // unexpired self-signed certificate matching domain.
 func (m *Manager) loadReusableSelfSignedPEM(dir, domain string) bool {
-	if dir == "" {
-		return false
-	}
-	certPEM, err := os.ReadFile(filepath.Join(dir, "cert.pem"))
-	if err != nil {
-		return false
-	}
-	keyPEM, err := os.ReadFile(filepath.Join(dir, "key.pem"))
-	if err != nil {
+	certPEM, keyPEM, ok := readPersistedPEMFiles(dir)
+	if !ok {
 		return false
 	}
 	if !isReusableSelfSignedPEM(certPEM, keyPEM, domain, time.Now()) {
 		return false
 	}
-	m.mat.Store(&certMaterial{certPEM: certPEM, keyPEM: keyPEM})
+	m.setMaterial(&certMaterial{certPEM: certPEM, keyPEM: keyPEM})
 	nlog.Core().Info("cert: loaded persisted self-signed certificate from disk", "dir", dir, "domain", domain)
 	return true
 }
@@ -214,7 +255,13 @@ func isReusableSelfSignedPEM(certPEM, keyPEM []byte, domain string, now time.Tim
 		return false
 	}
 	// Must be self-signed (not an ACME/CA cert left over from another mode).
-	if err := leaf.CheckSignatureFrom(leaf); err != nil {
+	// Use RawIssuer/RawSubject + CheckSignature rather than CheckSignatureFrom,
+	// because v3 leaf certs without BasicConstraintsValid/KeyUsageCertSign fail
+	// CheckSignatureFrom.
+	if !bytes.Equal(leaf.RawIssuer, leaf.RawSubject) {
+		return false
+	}
+	if err := leaf.CheckSignature(leaf.SignatureAlgorithm, leaf.RawTBSCertificate, leaf.Signature); err != nil {
 		return false
 	}
 	// Must match the requested domain / IP.
@@ -222,6 +269,55 @@ func isReusableSelfSignedPEM(certPEM, keyPEM []byte, domain string, now time.Tim
 		return false
 	}
 	return true
+}
+
+// validateConfig performs cheap preflight checks for modes that can fail
+// before tearing down a running ACME instance.
+func validateConfig(cfg config.CertConfig) error {
+	mode := resolveModeFor(cfg)
+	switch mode {
+	case "none", "", "self":
+		return nil
+	case "file":
+		certPEM, err := os.ReadFile(cfg.CertFile)
+		if err != nil {
+			return fmt.Errorf("cert file: %w", err)
+		}
+		keyPEM, err := os.ReadFile(cfg.KeyFile)
+		if err != nil {
+			return fmt.Errorf("key file: %w", err)
+		}
+		if err := validateKeyPair(certPEM, keyPEM); err != nil {
+			return fmt.Errorf("invalid certificate pair: %w", err)
+		}
+		return nil
+	case "content":
+		if cfg.CertContent == "" || cfg.KeyContent == "" {
+			if _, _, ok := readValidPersistedPEM(cfg.CertDir); ok {
+				return nil
+			}
+			return fmt.Errorf("cert_mode 'content' requires both cert_content and key_content")
+		}
+		if err := validateKeyPair([]byte(cfg.CertContent), []byte(cfg.KeyContent)); err != nil {
+			return fmt.Errorf("invalid certificate content: %w", err)
+		}
+		return nil
+	case "http":
+		if normalizeACMEDomain(cfg.Domain) == "" {
+			return fmt.Errorf("cert.domain is required for ACME modes (http/dns)")
+		}
+		return nil
+	case "dns":
+		if normalizeACMEDomain(cfg.Domain) == "" {
+			return fmt.Errorf("cert.domain is required for ACME modes (http/dns)")
+		}
+		if _, err := buildDNSSolver(cfg); err != nil {
+			return fmt.Errorf("build dns solver: %w", err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unknown cert_mode: %q (supported: http, dns, self, file, content, none)", mode)
+	}
 }
 
 // Reconfigure applies a new cert configuration at runtime (e.g. from panel push).
@@ -254,6 +350,10 @@ func (m *Manager) Reconfigure(ctx context.Context, newCfg config.CertConfig) (bo
 	}
 	m.mu.Unlock()
 
+	if err := validateConfig(newCfg); err != nil {
+		return false, fmt.Errorf("cert reconfigure: %w", err)
+	}
+
 	if needTearDown {
 		m.tearDownACME()
 	}
@@ -266,7 +366,23 @@ func (m *Manager) Reconfigure(ctx context.Context, newCfg config.CertConfig) (bo
 		m.mu.Lock()
 		m.cfg = prevCfg
 		m.mu.Unlock()
-		m.mat.Store(oldMat)
+		restoreMat := func() {
+			if oldMat != nil && len(oldMat.certPEM) > 0 && len(oldMat.keyPEM) > 0 {
+				m.storePEMTo(prevCfg.CertDir, oldMat.certPEM, oldMat.keyPEM)
+			} else {
+				m.setMaterial(oldMat)
+			}
+		}
+		restoreMat()
+		if needTearDown {
+			prevMode := resolveModeFor(prevCfg)
+			if prevMode == "http" || prevMode == "dns" {
+				if restartErr := m.Start(ctx); restartErr != nil {
+					nlog.Core().Warn("cert reconfigure: failed to restart previous ACME config on rollback", "error", restartErr)
+					restoreMat()
+				}
+			}
+		}
 		return false, fmt.Errorf("cert reconfigure: %w", err)
 	}
 
@@ -290,6 +406,7 @@ func (m *Manager) tearDownACME() {
 	m.acmeStarted = false
 	m.acmeFingerprint = ""
 	m.lastStorageSync = time.Time{}
+	m.renewed.Store(false)
 	m.mu.Unlock()
 
 	if cancel != nil {
@@ -315,7 +432,7 @@ func acmeFingerprint(cfg config.CertConfig) string {
 	var b strings.Builder
 	b.WriteString(resolveModeFor(cfg))
 	b.WriteByte('|')
-	b.WriteString(strings.TrimSpace(cfg.Domain))
+	b.WriteString(normalizeACMEDomain(cfg.Domain))
 	b.WriteByte('|')
 	b.WriteString(strings.TrimSpace(cfg.Email))
 	b.WriteByte('|')
@@ -387,6 +504,11 @@ func (m *Manager) CertRenewed() bool {
 // bytes than the currently loaded material (e.g. renewed by another node sharing
 // ACMEStorageDir). When force is false, checks are throttled.
 func (m *Manager) syncSharedACMEStorage(ctx context.Context, force bool) bool {
+	return m.syncSharedACMEStorageWithHook(ctx, force, nil)
+}
+
+// syncSharedACMEStorageWithHook 在首次比较后运行可选钩子，以便确定性验证并发更新。
+func (m *Manager) syncSharedACMEStorageWithHook(ctx context.Context, force bool, afterCompare func()) bool {
 	m.mu.Lock()
 	if !m.acmeStarted || m.acmeStorageRef == nil || m.acmeIssuerKey == "" || m.acmeDomain == "" {
 		m.mu.Unlock()
@@ -412,15 +534,28 @@ func (m *Manager) syncSharedACMEStorage(ctx context.Context, force bool) bool {
 	if cur != nil && bytes.Equal(cur.certPEM, certPEM) && bytes.Equal(cur.keyPEM, keyPEM) {
 		return false
 	}
+	if afterCompare != nil {
+		afterCompare()
+	}
 
+	m.persistMu.Lock()
 	m.mu.Lock()
-	if m.acmeGen != gen {
+	if !m.acmeStarted || m.acmeGen != gen {
 		m.mu.Unlock()
+		m.persistMu.Unlock()
 		return false
 	}
+	cur = m.mat.Load()
+	if cur != nil && bytes.Equal(cur.certPEM, certPEM) && bytes.Equal(cur.keyPEM, keyPEM) {
+		m.mu.Unlock()
+		m.persistMu.Unlock()
+		return false
+	}
+	m.mat.Store(&certMaterial{certPEM: certPEM, keyPEM: keyPEM})
 	m.mu.Unlock()
+	persistPEMTo(certDir, certPEM, keyPEM)
+	m.persistMu.Unlock()
 
-	m.storePEMTo(certDir, certPEM, keyPEM)
 	nlog.Core().Info("TLS certificate reloaded from shared ACME storage", "domain", domain)
 	return true
 }
@@ -449,7 +584,7 @@ func (m *Manager) Start(ctx context.Context) error {
 
 	switch mode {
 	case "none", "":
-		m.mat.Store(nil)
+		m.setMaterial(nil)
 		return nil
 	case "file":
 		return m.startFile(cfg)
@@ -591,6 +726,11 @@ func (m *Manager) acmeStorage() *certmagic.FileStorage {
 }
 
 func (m *Manager) startACME(ctx context.Context, cfg config.CertConfig, dnsSolver *certmagic.DNS01Solver) error {
+	domain := normalizeACMEDomain(cfg.Domain)
+	if domain == "" {
+		return fmt.Errorf("cert.domain is required for ACME modes (http/dns)")
+	}
+
 	m.mu.Lock()
 	// Idempotent for unchanged config: Reconfigure already tore down stale ACME state.
 	if m.acmeStarted {
@@ -600,11 +740,6 @@ func (m *Manager) startACME(ctx context.Context, cfg config.CertConfig, dnsSolve
 	m.acmeGen++
 	gen := m.acmeGen
 	m.mu.Unlock()
-
-	domain := strings.TrimSpace(cfg.Domain)
-	if domain == "" {
-		return fmt.Errorf("cert.domain is required for ACME modes (http/dns)")
-	}
 
 	if cfg.CertDir != "" {
 		if err := os.MkdirAll(cfg.CertDir, 0o755); err != nil {
@@ -675,12 +810,23 @@ func (m *Manager) startACME(ctx context.Context, cfg config.CertConfig, dnsSolve
 			if !active {
 				return nil
 			}
-			if err := m.loadPEMFromStorageWithDir(evtCtx, storage, issuerKey, domain, certDir, gen); err != nil {
+			applied, err := m.loadPEMFromStorageWithDir(evtCtx, storage, issuerKey, domain, certDir, gen)
+			if err != nil {
 				nlog.Core().Error("failed to reload cert after renewal", "error", err)
 				return nil
 			}
-			m.renewed.Store(true)
-			nlog.Core().Info("TLS certificate reloaded after renewal", "domain", domain)
+			if !applied {
+				return nil
+			}
+			m.mu.Lock()
+			active = m.acmeGen == gen
+			if active {
+				m.renewed.Store(true)
+			}
+			m.mu.Unlock()
+			if active {
+				nlog.Core().Info("TLS certificate reloaded after renewal", "domain", domain)
+			}
 			return nil
 		},
 	})
@@ -713,7 +859,13 @@ func (m *Manager) startACME(ctx context.Context, cfg config.CertConfig, dnsSolve
 	// Use non-interactive ObtainCertAsync so empty Email never blocks on os.Stdin
 	// or mutates global certmagic.DefaultACME.Agreed; cert_failed cancels obtainCtx
 	// immediately after the first failed attempt.
-	if err := magic.ObtainCertAsync(obtainCtx, domain); err != nil {
+	obtain := m.acmeObtain
+	if obtain == nil {
+		obtain = func(ctx context.Context, cfg *certmagic.Config, domain string) error {
+			return cfg.ObtainCertAsync(ctx, domain)
+		}
+	}
+	if err := obtain(obtainCtx, magic, domain); err != nil {
 		initialErrMu.Lock()
 		cause := initialErr
 		initialErrMu.Unlock()
@@ -726,12 +878,23 @@ func (m *Manager) startACME(ctx context.Context, cfg config.CertConfig, dnsSolve
 	obtainCancel()
 
 	issuerKey := magic.Issuers[0].IssuerKey()
-	if err := m.loadPEMFromStorageWithDir(acmeCtx, storage, issuerKey, domain, certDir, gen); err != nil {
+	applied, err := m.loadPEMFromStorageWithDir(acmeCtx, storage, issuerKey, domain, certDir, gen)
+	if err != nil {
 		cleanup()
 		return fmt.Errorf("load cert from storage: %w", err)
 	}
+	if !applied {
+		cleanup()
+		return context.Canceled
+	}
 
-	if err := magic.ManageAsync(acmeCtx, []string{domain}); err != nil {
+	manage := m.acmeManage
+	if manage == nil {
+		manage = func(ctx context.Context, cfg *certmagic.Config, domains []string) error {
+			return cfg.ManageAsync(ctx, domains)
+		}
+	}
+	if err := manage(acmeCtx, magic, []string{domain}); err != nil {
 		cleanup()
 		return fmt.Errorf("start cert manager: %w", err)
 	}
@@ -810,7 +973,7 @@ func normalizeACMEDomain(domain string) string {
 		prefix = "*."
 		rest = rest[2:]
 	}
-	if ascii, err := idna.ToASCII(rest); err == nil && ascii != "" {
+	if ascii, err := idna.ToASCII(strings.ToLower(rest)); err == nil && ascii != "" {
 		return prefix + strings.ToLower(ascii)
 	}
 	return strings.ToLower(d)
@@ -844,20 +1007,26 @@ func (m *Manager) loadPEMFromStorage(ctx context.Context, storage certmagic.Stor
 	m.mu.Lock()
 	certDir := m.cfg.CertDir
 	m.mu.Unlock()
-	return m.loadPEMFromStorageWithDir(ctx, storage, issuerKey, domain, certDir, 0)
+	_, err := m.loadPEMFromStorageWithDir(ctx, storage, issuerKey, domain, certDir, 0)
+	return err
 }
 
-func (m *Manager) loadPEMFromStorageWithDir(ctx context.Context, storage certmagic.Storage, issuerKey, domain, certDir string, gen uint64) error {
+func (m *Manager) loadPEMFromStorageWithDir(ctx context.Context, storage certmagic.Storage, issuerKey, domain, certDir string, gen uint64) (bool, error) {
 	certPEM, keyPEM, err := readPEMFromStorage(ctx, storage, issuerKey, domain)
 	if err != nil {
-		return err
+		return false, err
 	}
+	m.persistMu.Lock()
+	defer m.persistMu.Unlock()
+
 	m.mu.Lock()
-	active := gen == 0 || m.acmeGen == gen
-	m.mu.Unlock()
-	if !active {
-		return nil
+	if gen != 0 && m.acmeGen != gen {
+		m.mu.Unlock()
+		return false, nil
 	}
-	m.storePEMTo(certDir, certPEM, keyPEM)
-	return nil
+	m.mat.Store(&certMaterial{certPEM: certPEM, keyPEM: keyPEM})
+	m.mu.Unlock()
+
+	persistPEMTo(certDir, certPEM, keyPEM)
+	return true, nil
 }

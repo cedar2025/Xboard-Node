@@ -276,3 +276,46 @@ func TestConnTracker_UnwrapReaderWriterDoesNotStripTrackedConn(t *testing.T) {
 		t.Fatal("N.UnwrapPacketWriter must not strip trackedPacketConn")
 	}
 }
+
+func TestConnTracker_SetDeviceLimitFuncNilDoesNotPanic(t *testing.T) {
+	tracker := NewConnTracker(0)
+	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	tracker.SetDeviceLimitFunc(func(string) (int, bool) { return 1, true })
+	tracker.SetDeviceLimitFunc(nil)
+
+	c := &testConn{}
+	wrapped := tracker.RoutedConnection(context.Background(), c, testInboundContext("uuid-1", "1.1.1.1"), nil, nil)
+	if c.closed || wrapped == c {
+		t.Fatal("expected connection to be admitted when device limit func is cleared to nil")
+	}
+	_ = wrapped.Close()
+}
+
+func TestConnTracker_EvictsDisplacedLocalHigherIP(t *testing.T) {
+	tracker := NewConnTracker(0)
+	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	tracker.SetDeviceLimitFunc(func(string) (int, bool) { return 2, true })
+
+	c1 := &testConn{}
+	w1 := tracker.RoutedConnection(context.Background(), c1, testInboundContext("uuid-1", "3.3.3.3"), nil, nil)
+	c2 := &testConn{}
+	w2 := tracker.RoutedConnection(context.Background(), c2, testInboundContext("uuid-1", "2.2.2.2"), nil, nil)
+
+	// Lexicographically smaller IP displaces 3.3.3.3 and must close c1.
+	c3 := &testConn{}
+	w3 := tracker.RoutedConnection(context.Background(), c3, testInboundContext("uuid-1", "1.1.1.1"), nil, nil)
+	if !c1.closed {
+		t.Fatal("expected displaced higher IP 3.3.3.3 connection to be closed")
+	}
+	if c2.closed || c3.closed {
+		t.Fatal("expected lower IPs 1.1.1.1 and 2.2.2.2 to remain open")
+	}
+
+	_, aliveIPs, connCount := tracker.GetUserTraffic()
+	if connCount != 2 || len(aliveIPs[1]) != 2 || !aliveIPs[1]["1.1.1.1"] || !aliveIPs[1]["2.2.2.2"] || aliveIPs[1]["3.3.3.3"] {
+		t.Fatalf("unexpected alive state after eviction: connCount=%d alive=%v", connCount, aliveIPs[1])
+	}
+	_ = w1
+	_ = w2.Close()
+	_ = w3.Close()
+}

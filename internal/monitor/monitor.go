@@ -79,10 +79,15 @@ func skipInterface(name string) bool {
 // collectNetSpeed calculates network in/out bytes per second since last call.
 // Returns -1, -1 on first call or if counters decreased (reboot).
 func collectNetSpeed() (inSpeed, outSpeed float64) {
+	return collectNetSpeedWithCounters(net.IOCounters)
+}
+
+// collectNetSpeedWithCounters 使用指定的计数器采集函数计算速率，便于验证采集失败时的行为。
+func collectNetSpeedWithCounters(countersFunc func(bool) ([]net.IOCountersStat, error)) (inSpeed, outSpeed float64) {
 	netMu.Lock()
 	defer netMu.Unlock()
 
-	counters, err := net.IOCounters(true) // per-interface
+	counters, err := countersFunc(true) // per-interface
 	if err != nil {
 		nlog.Core().Debug("failed to get network counters", "error", err)
 		return -1, -1
@@ -146,18 +151,23 @@ func Collect() Status {
 }
 
 func collectUncached() Status {
+	return collectUncachedWithCPU(cpu.Percent)
+}
+
+// collectUncachedWithCPU 使用指定的 CPU 采集函数，保留其他指标的实际采集行为。
+func collectUncachedWithCPU(cpuPercentFunc func(time.Duration, bool) ([]float64, error)) Status {
 	var s Status
 
 	s.Uptime = uint64(time.Since(startTime).Seconds())
 
-	if cpuPercent, err := cpu.Percent(0, false); err == nil && len(cpuPercent) > 0 {
+	if cpuPercent, err := cpuPercentFunc(0, false); err == nil && len(cpuPercent) > 0 {
 		s.CPU = cpuPercent[0]
 	} else if err != nil {
 		nlog.Core().Debug("failed to get CPU usage", "error", err)
 	}
 
 	// Per-core CPU usage (best-effort; safe if it fails).
-	if perCore, err := cpu.Percent(0, true); err == nil && len(perCore) > 0 {
+	if perCore, err := cpuPercentFunc(0, true); err == nil && len(perCore) > 0 {
 		s.CPUPerCore = perCore
 	}
 

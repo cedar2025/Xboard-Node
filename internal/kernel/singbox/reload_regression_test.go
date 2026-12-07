@@ -30,6 +30,18 @@ type reloadWrongInbound struct{ reloadTestInbound }
 
 func (reloadWrongInbound) UpdateUsers([]option.VLESSUser) error { return nil }
 
+// updateBusinessInbound 模拟支持 VMess 热更新的入站并记录最后一次更新的用户。
+type updateBusinessInbound struct {
+	reloadTestInbound
+	users []option.VMessUser
+	err   error
+}
+
+func (i *updateBusinessInbound) UpdateUsers(users []option.VMessUser) error {
+	i.users = append([]option.VMessUser(nil), users...)
+	return i.err
+}
+
 // reloadTestManager 记录入站重建所使用的选项。
 type reloadTestManager struct {
 	adapter.InboundManager
@@ -119,6 +131,40 @@ func TestReloadUsersRecreateFailurePreservesState(t *testing.T) {
 	}
 }
 
+// TestReloadRouteFailurePreservesStateAndCanRetry 验证路由失败不触碰入站及用户状态，恢复后可重试。
+func TestReloadRouteFailurePreservesStateAndCanRetry(t *testing.T) {
+	inbound := &updateBusinessInbound{}
+	s, manager, router := newReloadTestBox(inbound)
+	oldNode := s.nodeConfig
+	oldUsers := append([]model.UserSpec(nil), s.users...)
+	oldMap := buildUserMap(oldUsers)
+	newUsers := []model.UserSpec{{ID: 2, UUID: "bbbbbbbb-5555-6666-7777-888888888888"}}
+	routeErr := errors.New("injected route failure")
+	router.err = routeErr
+
+	if err := s.Reload(oldNode, newUsers, kernel.TLSCert{}); !errors.Is(err, routeErr) {
+		t.Fatalf("Reload() error = %v, want wrapped route error", err)
+	}
+	if !router.called || manager.inbound != inbound || manager.created != nil || inbound.users != nil {
+		t.Fatal("路由失败后入站被修改")
+	}
+	if s.nodeConfig != oldNode || !reflect.DeepEqual(s.users, oldUsers) || !reflect.DeepEqual(s.connTracker.uuidMap, oldMap) {
+		t.Fatal("路由失败后已提交用户或节点状态")
+	}
+
+	// 路由恢复后重试同一配置，确认失败没有污染后续更新。
+	router.err = nil
+	if err := s.Reload(oldNode, newUsers, kernel.TLSCert{}); err != nil {
+		t.Fatalf("重试 Reload() error = %v", err)
+	}
+	if manager.inbound != inbound || manager.created != nil || len(inbound.users) != 1 || inbound.users[0].UUID != newUsers[0].UUID {
+		t.Fatal("重试未通过现有入站更新用户")
+	}
+	if !reflect.DeepEqual(s.users, newUsers) || !reflect.DeepEqual(s.connTracker.uuidMap, buildUserMap(newUsers)) {
+		t.Fatal("重试后用户或追踪器状态不一致")
+	}
+}
+
 func TestReloadRejectsOutboundChangeAndRoutingFailure(t *testing.T) {
 	t.Run("outbound change", func(t *testing.T) {
 		s, manager, router := newReloadTestBox(reloadTestInbound{})
@@ -142,4 +188,31 @@ func TestReloadRejectsOutboundChangeAndRoutingFailure(t *testing.T) {
 			t.Fatal("routing failure modified inbound or saved state")
 		}
 	})
+}
+
+func TestRemoveUsersClosesOnlyRemovedConnections(t *testing.T) {
+	s, _, _ := newReloadTestBox(&updateBusinessInbound{})
+	first := s.users[0]
+	second := model.UserSpec{ID: 2, UUID: "bbbbbbbb-5555-6666-7777-888888888888"}
+	if n, err := s.AddUsers([]model.UserSpec{second}); n != 1 || err != nil {
+		t.Fatalf("AddUsers() = %d, %v", n, err)
+	}
+	removed := &testConn{}
+	kept := &testConn{}
+	s.connTracker.RoutedConnection(context.Background(), removed, testInboundContext(first.UUID, "1.1.1.1"), nil, nil)
+	keptConn := s.connTracker.RoutedConnection(context.Background(), kept, testInboundContext(second.UUID, "1.1.1.2"), nil, nil)
+	defer keptConn.Close()
+	if n, err := s.RemoveUsers([]model.UserSpec{first}); n != 1 || err != nil {
+		t.Fatalf("RemoveUsers() = %d, %v", n, err)
+	}
+	if !removed.closed || kept.closed || s.connTracker.ActiveCount() != 1 {
+		t.Fatalf("unexpected connection state: removed=%v kept=%v active=%d", removed.closed, kept.closed, s.connTracker.ActiveCount())
+	}
+
+	if n, err := s.RemoveUsers([]model.UserSpec{second}); n != 1 || err != nil {
+		t.Fatalf("RemoveUsers(last) = %d, %v", n, err)
+	}
+	if s.box != nil || len(s.users) != 0 || !kept.closed || s.connTracker.ActiveCount() != 0 {
+		t.Fatalf("unexpected stopped state: box=%v users=%v closed=%v active=%d", s.box != nil, s.users, kept.closed, s.connTracker.ActiveCount())
+	}
 }

@@ -130,6 +130,7 @@ type ConnTracker struct {
 	idToUUID map[string]string  // strconv.Itoa(userID) → UUID (for protocols using numeric username like naive)
 	connMap  map[string]io.Closer
 	connUUID map[string]string
+	connIP   map[string]string
 
 	idCounter atomic.Int64
 
@@ -152,6 +153,7 @@ func NewConnTracker(_ int) *ConnTracker {
 		uuidMap:       make(map[string]int),
 		connMap:       make(map[string]io.Closer),
 		connUUID:      make(map[string]string),
+		connIP:        make(map[string]string),
 		globalDevices: make(map[int]map[string]bool),
 	}
 }
@@ -195,6 +197,10 @@ func (t *ConnTracker) RefreshSpeedLimiters() {
 
 // SetDeviceLimitFunc configures the per-user device limit lookup for gate-keeping.
 func (t *ConnTracker) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) {
+	if fn == nil {
+		t.deviceLimitFunc.Store(nil)
+		return
+	}
 	t.deviceLimitFunc.Store(&fn)
 }
 
@@ -267,26 +273,8 @@ func (t *ConnTracker) RoutedConnection(
 ) net.Conn {
 	uuid, uid, us := t.resolveUser(metadata.User)
 	sourceIP := metadata.Source.Addr.String()
-
-	// Device limit gate-keeping + connection registration (atomic under us.mu)
-	if !t.admitAndTrackConn(us, uuid, uid, sourceIP) {
-		nlog.Core().Info("singbox: device limit gate-keep, rejecting connection",
-			"user", uuid, "ip", sourceIP)
-		conn.Close()
-		return conn
-	}
-
 	connID := t.nextID()
-
-	var lim *rate.Limiter
-	if slf := t.speedLimitFunc.Load(); slf != nil {
-		resolved := (*slf)(uuid)
-		if us != nil {
-			us.limiter.Store(resolved)
-		} else {
-			lim = resolved
-		}
-	}
+	lim := t.resolveConnLimiter(uuid, us)
 
 	wrapped := &trackedConn{
 		Conn:     conn,
@@ -298,11 +286,14 @@ func (t *ConnTracker) RoutedConnection(
 		limiter:  lim,
 		ctx:      ctx,
 	}
-	// 保存包装连接，强制关闭时同步清理设备计数。
-	t.usersMu.Lock()
-	t.connMap[connID] = wrapped
-	t.connUUID[connID] = uuid
-	t.usersMu.Unlock()
+
+	// Device limit gate-keeping + atomic registration + displaced IP eviction.
+	if !t.admitAndTrackConn(us, uuid, uid, sourceIP, connID, wrapped) {
+		nlog.Core().Info("singbox: device limit gate-keep, rejecting connection",
+			"user", uuid, "ip", sourceIP)
+		conn.Close()
+		return conn
+	}
 	return wrapped
 }
 
@@ -314,26 +305,8 @@ func (t *ConnTracker) RoutedPacketConnection(
 ) N.PacketConn {
 	uuid, uid, us := t.resolveUser(metadata.User)
 	sourceIP := metadata.Source.Addr.String()
-
-	// Device limit gate-keeping + connection registration (atomic under us.mu)
-	if !t.admitAndTrackConn(us, uuid, uid, sourceIP) {
-		nlog.Core().Info("singbox: device limit gate-keep, rejecting UDP connection",
-			"user", uuid, "ip", sourceIP)
-		conn.Close()
-		return conn
-	}
-
 	connID := t.nextID()
-
-	var lim *rate.Limiter
-	if slf := t.speedLimitFunc.Load(); slf != nil {
-		resolved := (*slf)(uuid)
-		if us != nil {
-			us.limiter.Store(resolved)
-		} else {
-			lim = resolved
-		}
-	}
+	lim := t.resolveConnLimiter(uuid, us)
 
 	wrapped := &trackedPacketConn{
 		PacketConn: conn,
@@ -345,19 +318,39 @@ func (t *ConnTracker) RoutedPacketConnection(
 		limiter:    lim,
 		ctx:        ctx,
 	}
-	// 记录包装连接，避免主动关闭时遗留在线设备计数。
-	t.usersMu.Lock()
-	t.connMap[connID] = wrapped
-	t.connUUID[connID] = uuid
-	t.usersMu.Unlock()
+
+	// Device limit gate-keeping + atomic registration + displaced IP eviction.
+	if !t.admitAndTrackConn(us, uuid, uid, sourceIP, connID, wrapped) {
+		nlog.Core().Info("singbox: device limit gate-keep, rejecting UDP connection",
+			"user", uuid, "ip", sourceIP)
+		conn.Close()
+		return conn
+	}
 	return wrapped
 }
 
-// admitAndTrackConn atomically checks the user's device limit and registers
-// the connection under us.mu so concurrent connections from distinct IPs cannot
-// race past the limit. Returns false if the connection should be rejected.
-func (t *ConnTracker) admitAndTrackConn(us *userStats, uuid string, userID int, sourceIP string) bool {
+func (t *ConnTracker) resolveConnLimiter(uuid string, us *userStats) *rate.Limiter {
+	if slf := t.speedLimitFunc.Load(); slf != nil {
+		resolved := (*slf)(uuid)
+		if us != nil {
+			us.limiter.Store(resolved)
+			return nil
+		}
+		return resolved
+	}
+	return nil
+}
+
+// admitAndTrackConn atomically checks the user's device limit, registers the
+// connection in connMap/us.ips, and evicts any displaced local higher-IP
+// connections so local active IPs never exceed limit. Returns false if rejected.
+func (t *ConnTracker) admitAndTrackConn(us *userStats, uuid string, userID int, sourceIP, connID string, closer io.Closer) bool {
 	if us == nil {
+		t.usersMu.Lock()
+		t.connMap[connID] = closer
+		t.connUUID[connID] = uuid
+		t.connIP[connID] = sourceIP
+		t.usersMu.Unlock()
 		return true
 	}
 
@@ -367,16 +360,65 @@ func (t *ConnTracker) admitAndTrackConn(us *userStats, uuid string, userID int, 
 		limit, hasLimit = (*dlf)(uuid)
 	}
 
+	t.usersMu.Lock()
 	us.mu.Lock()
-	defer us.mu.Unlock()
 
 	if hasLimit && limit > 0 && t.shouldRejectDeviceLocked(us, userID, sourceIP, limit) {
+		us.mu.Unlock()
+		t.usersMu.Unlock()
 		return false
 	}
 
 	us.connCount++
 	us.ips[sourceIP]++
-	return true
+	t.connMap[connID] = closer
+	t.connUUID[connID] = uuid
+	t.connIP[connID] = sourceIP
+
+	var toClose []io.Closer
+	var selfEvicted bool
+	if hasLimit && limit > 0 && len(us.ips) > limit {
+		localIPs := make([]string, 0, len(us.ips))
+		for ip := range us.ips {
+			localIPs = append(localIPs, ip)
+		}
+		sort.Strings(localIPs)
+		evictSet := make(map[string]bool, len(localIPs)-limit)
+		for _, ip := range localIPs[limit:] {
+			evictSet[ip] = true
+		}
+		selfEvicted = evictSet[sourceIP]
+		for id, u := range t.connUUID {
+			if id == connID && selfEvicted {
+				continue
+			}
+			if u == uuid && evictSet[t.connIP[id]] {
+				if c := t.connMap[id]; c != nil {
+					toClose = append(toClose, c)
+				}
+			}
+		}
+		if selfEvicted {
+			// Roll back before unlock so caller closes conn exactly once.
+			delete(t.connMap, connID)
+			delete(t.connUUID, connID)
+			delete(t.connIP, connID)
+			if us.ips[sourceIP] <= 1 {
+				delete(us.ips, sourceIP)
+			} else {
+				us.ips[sourceIP]--
+			}
+			us.connCount--
+		}
+	}
+
+	us.mu.Unlock()
+	t.usersMu.Unlock()
+
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+	return !selfEvicted
 }
 
 // checkDeviceGate rejects connections exceeding device limit.
@@ -558,6 +600,7 @@ func (t *ConnTracker) removeConnRef(connID string) {
 	t.usersMu.Lock()
 	delete(t.connMap, connID)
 	delete(t.connUUID, connID)
+	delete(t.connIP, connID)
 	t.usersMu.Unlock()
 }
 

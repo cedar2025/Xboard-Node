@@ -28,36 +28,76 @@ var (
 )
 
 func main() {
+	mainWithDeps(os.Exit, runWithReload)
+}
+
+// mainWithDeps 分发命令行参数，并通过注入的回调保留入口退出和重载行为。
+func mainWithDeps(exit func(int), run func(context.Context, *config.RootConfig, string, func(context.Context, *config.Config) error, func(int))) {
+	mainWithNormalize(exit, run, (*config.RootConfig).NormalizeInstances)
+}
+
+// mainWithNormalize 隔离入口配置归一化，便于验证失败路径。
+func mainWithNormalize(exit func(int), run func(context.Context, *config.RootConfig, string, func(context.Context, *config.Config) error, func(int)), normalize func(*config.RootConfig) ([]*config.Config, error)) {
 	configPath := flag.String("c", "config.yml", "config file path")
 	showVersion := flag.Bool("v", false, "show version")
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Printf("xboard-node %s (built %s)\n", version, buildTime)
-		os.Exit(0)
+		exit(0)
+		return
 	}
 
 	rootCfg, err := config.LoadRoot(*configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
-		os.Exit(1)
+		exit(1)
+		return
 	}
 
-	instances, err := rootCfg.NormalizeInstances()
+	instances, err := normalize(rootCfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to normalize config: %v\n", err)
-		os.Exit(1)
+		exit(1)
+		return
 	}
 	config.InitLogger(instances[0].Log)
 
 	// Apply runtime memory tuning before anything else allocates.
 	applyRuntimeConfig(instances[0].Runtime)
 
-	runWithReload(rootCfg, *configPath)
+	run(context.Background(), rootCfg, *configPath, func(ctx context.Context, cfg *config.Config) error {
+		return service.New(cfg).Run(ctx)
+	}, exit)
 }
 
-// runWithReload restarts all node services when the config file changes.
-func runWithReload(initialRoot *config.RootConfig, configPath string) {
+// runWithReload 将进程生命周期及其依赖交给可取消的重载实现。
+func runWithReload(ctx context.Context, initialRoot *config.RootConfig, configPath string, runNode func(context.Context, *config.Config) error, exit func(int)) {
+	runWithReloadContext(ctx, initialRoot, configPath, runNode, exit)
+}
+
+// runWithReloadContext 运行可取消的重载生命周期；退出回调用于保持进程入口的退出行为。
+func runWithReloadContext(parent context.Context, initialRoot *config.RootConfig, configPath string, runNode func(context.Context, *config.Config) error, exit func(int)) {
+	runWithReloadDeps(parent, initialRoot, configPath, runNode, func(ctx context.Context, cfg *config.Config) error {
+		return machine.New(cfg).Run(ctx)
+	}, exit)
+}
+
+// machineRunner 运行单个机器实例，并在上下文取消时结束其生命周期。
+type machineRunner func(context.Context, *config.Config) error
+
+// runWithReloadDeps 允许隔离 machine 运行器，同时保留生产环境的生命周期行为。
+func runWithReloadDeps(parent context.Context, initialRoot *config.RootConfig, configPath string, runNode func(context.Context, *config.Config) error, runMachine machineRunner, exit func(int)) {
+	runWithReloadCandidates(parent, initialRoot, configPath, runNode, runMachine, exit, nil)
+}
+
+// runWithReloadCandidates 允许测试注入重载候选，空通道时使用生产配置监听器。
+func runWithReloadCandidates(parent context.Context, initialRoot *config.RootConfig, configPath string, runNode, runMachine func(context.Context, *config.Config) error, exit func(int), candidates <-chan *config.RootConfig) {
+	runWithReloadInjected(parent, initialRoot, configPath, runNode, runMachine, exit, candidates, net.Listen, (*config.RootConfig).NormalizeInstances)
+}
+
+// runWithReloadInjected 注入监听器及归一化函数，以隔离生命周期异常路径。
+func runWithReloadInjected(parent context.Context, initialRoot *config.RootConfig, configPath string, runNode, runMachine func(context.Context, *config.Config) error, exit func(int), candidates <-chan *config.RootConfig, listen func(string, string) (net.Listener, error), normalize func(*config.RootConfig) ([]*config.Config, error)) {
 	var healthSrv *http.Server
 	var healthPort int
 	startHealth := func(port int) error {
@@ -65,7 +105,7 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 			healthPort = 0
 			return nil
 		}
-		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+		ln, err := listen("tcp", fmt.Sprintf(":%d", port))
 		if err != nil {
 			return fmt.Errorf("listen health port %d: %w", port, err)
 		}
@@ -88,18 +128,21 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		return nil
 	}
 
-	initialInstances, err := initialRoot.NormalizeInstances()
+	initialInstances, err := normalize(initialRoot)
 	if err != nil {
 		nlog.Core().Error("failed to normalize initial config", "error", err)
-		os.Exit(1)
+		exit(1)
+		return
 	}
 	if err := config.ValidateStartupLayout(initialInstances); err != nil {
 		nlog.Core().Error("startup layout validation failed", "error", err)
-		os.Exit(1)
+		exit(1)
+		return
 	}
 	if err := startHealth(initialInstances[0].HealthPort); err != nil {
 		nlog.Core().Error("failed to start health check listener", "error", err)
-		os.Exit(1)
+		exit(1)
+		return
 	}
 	defer func() {
 		if healthSrv != nil {
@@ -108,38 +151,48 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 	}()
 
 	// 信号监听属于进程生命周期，不能随单次重载一起结束。
-	processCtx, stopProcess := context.WithCancel(context.Background())
+	processCtx, stopProcess := context.WithCancel(parent)
 	defer stopProcess()
 	signalCtx, stopSignals := context.WithCancel(context.Background())
 	defer stopSignals()
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
-	go handleShutdownSignals(signalCtx, stopProcess, sigCh, 15*time.Second, os.Exit)
+	go handleShutdownSignals(signalCtx, stopProcess, sigCh, 15*time.Second, exit)
 
 	for root := initialRoot; ; {
+		instances, err := normalize(root)
+		if err != nil {
+			nlog.Core().Error("failed to normalize config", "error", err)
+			exit(1)
+			return
+		}
+		if err := config.ValidateStartupLayout(instances); err != nil {
+			nlog.Core().Error("startup layout validation failed", "error", err)
+			exit(1)
+			return
+		}
+
 		ctx, cancel := context.WithCancel(processCtx)
 
 		reloadCh := make(chan *config.RootConfig, 1)
 
-		watcher, err := config.WatchConfigRoot(ctx, configPath, func(newCfg *config.RootConfig) {
-			select {
-			case reloadCh <- newCfg:
-			default:
+		var watcher *config.Watcher
+		if candidates == nil {
+			watcher, err = config.WatchConfigRoot(ctx, configPath, func(newCfg *config.RootConfig) {
+				select {
+				case reloadCh <- newCfg:
+				default:
+				}
+			})
+			if err != nil {
+				nlog.Core().Warn("config watcher unavailable, hot-reload disabled", "error", err)
 			}
-		})
-		if err != nil {
-			nlog.Core().Warn("config watcher unavailable, hot-reload disabled", "error", err)
 		}
-
-		instances, err := root.NormalizeInstances()
-		if err != nil {
-			nlog.Core().Error("failed to normalize config", "error", err)
-			os.Exit(1)
-		}
-		if err := config.ValidateStartupLayout(instances); err != nil {
-			nlog.Core().Error("startup layout validation failed", "error", err)
-			os.Exit(1)
+		// 注入通道直接连接等待循环，避免测试依赖文件监听时序。
+		reloadInput := (<-chan *config.RootConfig)(reloadCh)
+		if candidates != nil {
+			reloadInput = candidates
 		}
 
 		if instances[0].HealthPort != healthPort {
@@ -169,8 +222,7 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 				defer wg.Done()
 				if instanceCfg.IsMachineMode() {
 					nlog.Core().Info("starting machine instance", "instance", instanceCfg.InstanceID, "machine_id", instanceCfg.Machine.MachineID, "panel_url", instanceCfg.Panel.URL)
-					orch := machine.New(instanceCfg)
-					if err := orch.Run(ctx); err != nil {
+					if err := runMachine(ctx, instanceCfg); err != nil {
 						nlog.Core().Error("machine instance exited with error", "instance", instanceCfg.InstanceID, "error", err)
 						sendErr(err)
 						cancel()
@@ -196,8 +248,7 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 								return
 							}
 						}
-						svc := service.New(nodeCfg)
-						if err := svc.Run(ctx); err != nil {
+						if err := runNode(ctx, nodeCfg); err != nil {
 							nlog.Core().Error("node service exited with error", "instance", nodeCfg.InstanceID, "node_id", nodeCfg.Panel.NodeID, "error", err)
 							sendErr(err)
 							cancel()
@@ -214,8 +265,8 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 	waitLoop:
 		for {
 			select {
-			case candidate := <-reloadCh:
-				norm, normErr := candidate.NormalizeInstances()
+			case candidate := <-reloadInput:
+				norm, normErr := normalize(candidate)
 				if normErr != nil {
 					nlog.Core().Error("reloaded config invalid (normalize), keeping current config", "error", normErr)
 					continue
@@ -243,7 +294,8 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		if newRoot == nil || processCtx.Err() != nil {
 			close(errCh)
 			if err := <-errCh; err != nil {
-				os.Exit(1)
+				exit(1)
+				return
 			}
 			nlog.Core().Info("stopped")
 			return

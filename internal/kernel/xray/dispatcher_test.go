@@ -291,9 +291,16 @@ func TestLimitDispatcher_UnlimitedToLimitedTransitionNoLeak(t *testing.T) {
 	// Transition user to device_limit=1
 	ld.UpdateLimits(map[string]int{email: 10}, map[string]int{email: 1}, nil)
 
-	// Open a limited connection from a second IP and close it
+	// Unlimited-phase IP 1.1.1.1 is still active, so a second IP must be rejected.
+	if !ld.checkDeviceLimit(email, "2.2.2.2", true) {
+		t.Fatal("second IP must be rejected while unlimited-phase IP is still active")
+	}
+	// Closing 1.1.1.1 frees the slot.
+	ld.delConn(email, "1.1.1.1")
+
+	// Now 2.2.2.2 is allowed, and closing it must not leak the slot.
 	if ld.checkDeviceLimit(email, "2.2.2.2", true) {
-		t.Fatal("first limited IP should be allowed")
+		t.Fatal("first limited IP should be allowed after unlimited-phase conn closed")
 	}
 	ld.delConn(email, "2.2.2.2")
 
@@ -302,11 +309,34 @@ func TestLimitDispatcher_UnlimitedToLimitedTransitionNoLeak(t *testing.T) {
 		t.Fatal("device slot leaked after unlimited->limited transition")
 	}
 	ld.delConn(email, "3.3.3.3")
-	ld.delConn(email, "1.1.1.1")
 
 	alive, _ := ld.GetConnectionState()
 	if len(alive[10]) != 0 {
 		t.Fatalf("expected no remaining alive IPs, got %v", alive[10])
+	}
+}
+
+func TestLimitDispatcher_RejectsUnseenLocalIPWhenAtLimit(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(33)
+	ld.UpdateLimits(map[string]int{email: 33}, map[string]int{email: 2}, nil)
+
+	if ld.checkDeviceLimit(email, "5.5.5.5", true) {
+		t.Fatal("first IP should be allowed")
+	}
+	if ld.checkDeviceLimit(email, "6.6.6.6", true) {
+		t.Fatal("second IP should be allowed")
+	}
+	// Even a lexicographically lower IP must be rejected once local count == limit.
+	if !ld.checkDeviceLimit(email, "1.1.1.1", true) {
+		t.Fatal("unseen lower IP must be rejected when local count is already at limit")
+	}
+
+	// Global tie-breaking still works when localCount < limit.
+	ld.delConn(email, "6.6.6.6")
+	ld.UpdateGlobalDevices(map[int][]string{33: {"9.9.9.9"}})
+	if ld.checkDeviceLimit(email, "2.2.2.2", true) {
+		t.Fatal("expected lower IP 2.2.2.2 to be allowed via global tie-breaking when localCount < limit")
 	}
 }
 

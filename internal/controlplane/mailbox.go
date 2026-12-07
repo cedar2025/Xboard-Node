@@ -66,9 +66,9 @@ func (m *NodeMailbox) SeedBaseline(users []model.UserSpec, config *model.NodeSpe
 func (m *NodeMailbox) ResetUserBaseline() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.hasFullUserState = false
 	if !m.dirtyUsers {
 		m.users = nil
-		m.hasFullUserState = false
 	}
 }
 
@@ -157,6 +157,9 @@ func (m *NodeMailbox) DrainIfReady() MailboxState {
 		state.Users = cloneUsers(m.users)
 		state.HasUsers = true
 		m.dirtyUsers = false
+		if !m.hasFullUserState {
+			m.users = nil
+		}
 	}
 	if m.dirtyDevices && m.deviceUsers != nil {
 		state.DeviceUsers = cloneDeviceUsers(m.deviceUsers)

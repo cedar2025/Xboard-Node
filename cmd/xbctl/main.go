@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -243,27 +244,32 @@ shortcuts:
 }
 
 func runStatus() error {
+	return runStatusWith(defaultMetaPath, systemctlState, instanceAwareHealth, collectInstanceRows)
+}
+
+// runStatusWith 注入文件路径和探测函数，避免测试访问实际系统。
+func runStatusWith(metaPath string, service, healthProbe func() string, collect func() ([]instanceRow, error)) error {
 	fmt.Println("xboard-node status")
 	fmt.Println()
 
 	// Version from install-meta.json
 	ver := "unknown"
-	if meta, err := loadInstallMeta(defaultMetaPath); err == nil {
+	if meta, err := loadInstallMeta(metaPath); err == nil {
 		ver = meta.Version
 	}
 	fmt.Printf("  version:  %s\n", ver)
 
 	// Service status
-	svc := systemctlState()
+	svc := service()
 	fmt.Printf("  service:  %s\n", svc)
 
 	// Health
-	health := instanceAwareHealth()
+	health := healthProbe()
 	fmt.Printf("  health:   %s\n", health)
 	fmt.Println()
 
 	// Instance list
-	rows, err := collectInstanceRows()
+	rows, err := collect()
 	if err != nil {
 		fmt.Printf("  (no instances found: %v)\n", err)
 		return nil
@@ -272,8 +278,13 @@ func runStatus() error {
 }
 
 func runList(args []string) error {
+	return runListWith(args, collectInstanceRows)
+}
+
+// runListWith 注入实例收集函数，避免测试访问系统服务。
+func runListWith(args []string, collect func() ([]instanceRow, error)) error {
 	output := parseOutput(args)
-	rows, err := collectInstanceRows()
+	rows, err := collect()
 	if err != nil {
 		return err
 	}
@@ -281,11 +292,16 @@ func runList(args []string) error {
 }
 
 func runInstance(args []string) error {
+	return runInstanceWith(args, collectInstanceRows)
+}
+
+// runInstanceWith 注入实例收集函数，隔离服务和健康探测。
+func runInstanceWith(args []string, collect func() ([]instanceRow, error)) error {
 	if len(args) == 0 {
-		return runList(nil)
+		return runListWith(nil, collect)
 	}
 	if args[0] == "list" {
-		return runList(args[1:])
+		return runListWith(args[1:], collect)
 	}
 	if args[0] != "get" {
 		return fmt.Errorf("unknown instance command: %s", args[0])
@@ -295,7 +311,7 @@ func runInstance(args []string) error {
 	}
 	id := args[1]
 	output := parseOutput(args[2:])
-	rows, err := collectInstanceRows()
+	rows, err := collect()
 	if err != nil {
 		return err
 	}
@@ -321,7 +337,12 @@ func runService(args []string) error {
 }
 
 func runHealth() error {
-	h := instanceAwareHealth()
+	return runHealthWith(instanceAwareHealth)
+}
+
+// runHealthWith 注入健康状态探测，避免测试访问实际端点。
+func runHealthWith(probe func() string) error {
+	h := probe()
 	fmt.Println(h)
 	if h == "down" {
 		return errors.New("health check failed")
@@ -330,42 +351,52 @@ func runHealth() error {
 }
 
 func runBind(args []string) error {
+	return runBindWith(args, ensureRoot, runBindAdd, removeBinding)
+}
+
+// runBindWith 注入权限检查及绑定操作，隔离真实系统配置与服务。
+func runBindWith(args []string, root func(string) error, add func(string, []string) error, remove func(string, int, int, string) error) error {
 	if len(args) == 0 {
 		return errors.New("usage: xbctl bind <add-node|add-machine|remove-node|remove-machine> ...")
 	}
-	if err := ensureRoot("bind"); err != nil {
+	if err := root("bind"); err != nil {
 		return err
 	}
 	sub := args[0]
 	rest := args[1:]
 	switch sub {
 	case "add-node":
-		return runBindAdd("node", rest)
+		return add("node", rest)
 	case "add-machine":
-		return runBindAdd("machine", rest)
+		return add("machine", rest)
 	case "remove-node":
 		panel, nodeID, err := parseRemoveNodeArgs(rest)
 		if err != nil {
 			return err
 		}
-		return removeBinding(panel, nodeID, 0, "")
+		return remove(panel, nodeID, 0, "")
 	case "remove-machine":
 		panel, machineID, err := parseRemoveMachineArgs(rest)
 		if err != nil {
 			return err
 		}
-		return removeBinding(panel, 0, machineID, "")
+		return remove(panel, 0, machineID, "")
 	case "remove":
 		if len(rest) == 0 {
 			return errors.New("usage: xbctl bind remove <instance-id>")
 		}
-		return removeBinding("", 0, 0, rest[0])
+		return remove("", 0, 0, rest[0])
 	default:
 		return fmt.Errorf("unknown bind command: %s", sub)
 	}
 }
 
 func runBindAdd(mode string, args []string) error {
+	return runBindAddWith(mode, args, runConfigInit, manageService)
+}
+
+// runBindAddWith 注入配置和服务操作，以便在不触碰系统服务时验证调用顺序。
+func runBindAddWith(mode string, args []string, initConfig func([]string) error, service func(string, ...string) error) error {
 	// Build configInit args from bind args
 	initArgs := []string{
 		"--mode", mode,
@@ -379,12 +410,12 @@ func runBindAdd(mode string, args []string) error {
 	// Pass through remaining args (--panel-url, --token, --node-id, --machine-id, --kernel, etc.)
 	initArgs = append(initArgs, args...)
 
-	if err := runConfigInit(initArgs); err != nil {
+	if err := initConfig(initArgs); err != nil {
 		return fmt.Errorf("bind failed: %w", err)
 	}
 	// Restart service to pick up new config
 	fmt.Println("Restarting service...")
-	if err := manageService("restart"); err != nil {
+	if err := service("restart"); err != nil {
 		return fmt.Errorf("service restart failed: %w", err)
 	}
 	fmt.Println("Binding added successfully")
@@ -392,10 +423,11 @@ func runBindAdd(mode string, args []string) error {
 }
 
 func runUpgrade(args []string) error {
-	if err := ensureRoot("upgrade"); err != nil {
-		return err
-	}
+	return runUpgradeWith(args, ensureRoot, runtime.GOARCH)
+}
 
+// parseUpgradeVersion 保持既有参数解析行为，提取请求的版本。
+func parseUpgradeVersion(args []string) string {
 	version := "latest"
 	for i := 0; i < len(args); i++ {
 		if (args[i] == "--version" || args[i] == "-v") && i+1 < len(args) {
@@ -408,28 +440,63 @@ func runUpgrade(args []string) error {
 		}
 	}
 
-	arch := runtime.GOARCH
-	if arch != "amd64" && arch != "arm64" {
-		return fmt.Errorf("unsupported architecture: %s", arch)
+	return version
+}
+
+// runUpgradeWith 注入权限检查和架构，使前置拒绝无需访问系统资源。
+func runUpgradeWith(args []string, root func(string) error, arch string) error {
+	return runUpgradeWithDeps(args, upgradeDeps{
+		root: root, arch: arch, binaryPath: defaultBinaryPath, cliPath: defaultCLIPath,
+		symlinkPath: "/usr/bin/xbctl", download: downloadFile, rename: os.Rename, service: func(action string) error { return manageService(action) },
+		command: func(path string, args ...string) ([]byte, error) { return exec.Command(path, args...).CombinedOutput() },
+		updateMeta: func(version string) {
+			if root, err := loadWritableRootConfig(defaultConfigPath); err == nil {
+				instances, _ := root.NormalizeInstances()
+				writeInstallMetaVersioned(defaultMetaPath, root, version, latestInstanceID(instances))
+			}
+		},
+	})
+}
+
+// upgradeDeps 将升级的外部副作用限制在显式依赖内。
+type upgradeDeps struct {
+	root                             func(string) error
+	arch                             string
+	binaryPath, cliPath, symlinkPath string
+	download                         func(string, string) error
+	rename                           func(string, string) error
+	service                          func(string) error
+	command                          func(string, ...string) ([]byte, error)
+	updateMeta                       func(string)
+}
+
+// runUpgradeWithDeps 使用指定依赖执行升级及失败回滚。
+func runUpgradeWithDeps(args []string, deps upgradeDeps) error {
+	if err := deps.root("upgrade"); err != nil {
+		return err
+	}
+	version := parseUpgradeVersion(args)
+	if deps.arch != "amd64" && deps.arch != "arm64" {
+		return fmt.Errorf("unsupported architecture: %s", deps.arch)
 	}
 
 	fmt.Println("Starting upgrade...")
 
-	binaryDir := filepath.Dir(defaultBinaryPath)
-	cliDir := filepath.Dir(defaultCLIPath)
+	binaryDir := filepath.Dir(deps.binaryPath)
+	cliDir := filepath.Dir(deps.cliPath)
 	newBinary := filepath.Join(binaryDir, ".xboard-node.new")
 	newCLI := filepath.Join(cliDir, ".xbctl.new")
 
-	binaryURL := resolveDownloadURL(fmt.Sprintf("xboard-node-linux-%s", arch), version)
-	cliURL := resolveDownloadURL(fmt.Sprintf("xbctl-linux-%s", arch), version)
+	binaryURL := resolveDownloadURL(fmt.Sprintf("xboard-node-linux-%s", deps.arch), version)
+	cliURL := resolveDownloadURL(fmt.Sprintf("xbctl-linux-%s", deps.arch), version)
 
 	fmt.Printf("Downloading %s...\n", binaryURL)
-	if err := downloadFile(binaryURL, newBinary); err != nil {
+	if err := deps.download(binaryURL, newBinary); err != nil {
 		return fmt.Errorf("download binary: %w", err)
 	}
 
 	fmt.Printf("Downloading %s...\n", cliURL)
-	if err := downloadFile(cliURL, newCLI); err != nil {
+	if err := deps.download(cliURL, newCLI); err != nil {
 		os.Remove(newBinary)
 		return fmt.Errorf("download xbctl: %w", err)
 	}
@@ -442,64 +509,64 @@ func runUpgrade(args []string) error {
 	}
 
 	// Validate downloaded binaries
-	if out, err := exec.Command(newBinary, "-v").CombinedOutput(); err != nil {
+	if out, err := deps.command(newBinary, "-v"); err != nil {
 		return cleanupFiles(newBinary, newCLI, fmt.Errorf("binary version check failed: %s", string(out)))
 	}
-	if out, err := exec.Command(newCLI, "version").CombinedOutput(); err != nil {
+	if out, err := deps.command(newCLI, "version"); err != nil {
 		return cleanupFiles(newBinary, newCLI, fmt.Errorf("xbctl version check failed: %s", string(out)))
 	}
 
 	// Backup existing binaries
-	backupBinary := defaultBinaryPath + ".bak"
-	backupCLI := defaultCLIPath + ".bak"
+	backupBinary := deps.binaryPath + ".bak"
+	backupCLI := deps.cliPath + ".bak"
 	// Backup existing binaries
-	if fileExists(defaultBinaryPath) {
-		if err := copyFile(defaultBinaryPath, backupBinary); err != nil {
+	if fileExists(deps.binaryPath) {
+		if err := copyFile(deps.binaryPath, backupBinary); err != nil {
 			return cleanupFiles(newBinary, newCLI, fmt.Errorf("backup binary: %w", err))
 		}
 	}
-	if fileExists(defaultCLIPath) {
-		if err := copyFile(defaultCLIPath, backupCLI); err != nil {
+	if fileExists(deps.cliPath) {
+		if err := copyFile(deps.cliPath, backupCLI); err != nil {
 			return cleanupFiles(newBinary, newCLI, fmt.Errorf("backup xbctl: %w", err))
 		}
 	}
 
 	// Atomic rename
-	if err := os.Rename(newBinary, defaultBinaryPath); err != nil {
+	if err := deps.rename(newBinary, deps.binaryPath); err != nil {
 		return cleanupFiles(newBinary, newCLI, fmt.Errorf("replace binary: %w", err))
 	}
-	if err := os.Rename(newCLI, defaultCLIPath); err != nil {
+	if err := deps.rename(newCLI, deps.cliPath); err != nil {
 		if fileExists(backupBinary) {
-			os.Rename(backupBinary, defaultBinaryPath)
+			deps.rename(backupBinary, deps.binaryPath)
 		}
 		os.Remove(newCLI)
 		return fmt.Errorf("replace xbctl: %w", err)
 	}
 
 	// Recreate /usr/bin/xbctl symlink
-	os.Remove("/usr/bin/xbctl")
-	os.Symlink(defaultCLIPath, "/usr/bin/xbctl")
+	os.Remove(deps.symlinkPath)
+	os.Symlink(deps.cliPath, deps.symlinkPath)
 
 	// Restart service
 	fmt.Println("Restarting service...")
-	manageService("reload")
-	if err := manageService("restart"); err != nil {
+	deps.service("reload")
+	if err := deps.service("restart"); err != nil {
 		fmt.Println("Restart failed, rolling back...")
 		rollbackOK := true
 		if fileExists(backupBinary) {
-			if e := os.Rename(backupBinary, defaultBinaryPath); e != nil {
+			if e := deps.rename(backupBinary, deps.binaryPath); e != nil {
 				fmt.Printf("Warning: rollback binary failed: %v\n", e)
 				rollbackOK = false
 			}
 		}
 		if fileExists(backupCLI) {
-			if e := os.Rename(backupCLI, defaultCLIPath); e != nil {
+			if e := deps.rename(backupCLI, deps.cliPath); e != nil {
 				fmt.Printf("Warning: rollback xbctl failed: %v\n", e)
 				rollbackOK = false
 			}
 		}
-		manageService("reload")
-		if e := manageService("restart"); e != nil {
+		deps.service("reload")
+		if e := deps.service("restart"); e != nil {
 			return fmt.Errorf("upgrade and rollback restart both failed: %w", e)
 		}
 		if rollbackOK {
@@ -514,7 +581,7 @@ func runUpgrade(args []string) error {
 
 	// Update install-meta.json
 	newVer := "unknown"
-	if out, err := exec.Command(defaultBinaryPath, "-v").CombinedOutput(); err == nil {
+	if out, err := deps.command(deps.binaryPath, "-v"); err == nil {
 		fields := strings.Fields(string(out))
 		if len(fields) >= 2 {
 			newVer = fields[1]
@@ -522,17 +589,23 @@ func runUpgrade(args []string) error {
 			newVer = strings.TrimSpace(string(out))
 		}
 	}
-	if root, err := loadWritableRootConfig(defaultConfigPath); err == nil {
-		instances, _ := root.NormalizeInstances()
-		writeInstallMetaVersioned(defaultMetaPath, root, newVer, latestInstanceID(instances))
-	}
+	deps.updateMeta(newVer)
 
 	fmt.Printf("Upgrade complete (version: %s)\n", newVer)
 	return nil
 }
 
 func runUninstall(args []string) error {
-	if err := ensureRoot("uninstall"); err != nil {
+	return runUninstallWith(args, ensureRoot, func() string {
+		var answer string
+		fmt.Scanln(&answer)
+		return answer
+	})
+}
+
+// runUninstallWith 注入权限检查和确认输入，使取消操作不触及系统资源。
+func runUninstallWith(args []string, root func(string) error, confirm func() string) error {
+	if err := root("uninstall"); err != nil {
 		return err
 	}
 
@@ -549,51 +622,68 @@ func runUninstall(args []string) error {
 
 	if !yes {
 		fmt.Print("Proceed with uninstall? [y/N]: ")
-		var answer string
-		fmt.Scanln(&answer)
+		answer := confirm()
 		if answer != "y" && answer != "Y" {
 			fmt.Println("Uninstall cancelled")
 			return nil
 		}
 	}
 
-	var warnings []string
+	return uninstallFiles(purge, uninstallDeps{
+		servicePath: serviceFilePath, openRCPath: openRCPath,
+		binaryPaths: []string{defaultBinaryPath, defaultCLIPath, "/usr/bin/xbctl"},
+		installRoot: defaultInstallRoot, metaPath: defaultMetaPath,
+		backend: serviceBackend, exists: fileExists, manage: func(action string) error { return manageService(action) },
+		remove: os.Remove, removeAll: os.RemoveAll,
+	})
+}
 
-	// Stop and disable service
-	path := serviceFilePath
-	if backend, err := serviceBackend(); err == nil && backend == "openrc" {
-		path = openRCPath
+// uninstallDeps 将卸载的系统操作和路径隔离，生产环境使用原有实现。
+type uninstallDeps struct {
+	servicePath, openRCPath, installRoot, metaPath string
+	binaryPaths                                    []string
+	backend                                        func() (string, error)
+	exists                                         func(string) bool
+	manage                                         func(string) error
+	remove                                         func(string) error
+	removeAll                                      func(string) error
+}
+
+// uninstallFiles 执行已确认的卸载，并保留非致命错误的警告行为。
+func uninstallFiles(purge bool, deps uninstallDeps) error {
+	var warnings []string
+	path := deps.servicePath
+	if backend, err := deps.backend(); err == nil && backend == "openrc" {
+		path = deps.openRCPath
 	}
-	if fileExists(path) {
-		if err := manageService("stop"); err != nil {
+	if deps.exists(path) {
+		if err := deps.manage("stop"); err != nil {
 			warnings = append(warnings, fmt.Sprintf("stop service: %v", err))
 		}
-		if err := manageService("disable"); err != nil {
+		if err := deps.manage("disable"); err != nil {
 			warnings = append(warnings, fmt.Sprintf("disable service: %v", err))
 		}
-		if err := os.Remove(path); err != nil {
+		if err := deps.remove(path); err != nil {
 			warnings = append(warnings, fmt.Sprintf("remove service file: %v", err))
 		}
-		manageService("reload")
+		deps.manage("reload")
 	}
 
-	// Remove binaries
-	// Remove binaries and symlinks
-	for _, p := range []string{defaultBinaryPath, defaultCLIPath, "/usr/bin/xbctl"} {
-		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+	for _, p := range deps.binaryPaths {
+		if err := deps.remove(p); err != nil && !os.IsNotExist(err) {
 			warnings = append(warnings, fmt.Sprintf("remove %s: %v", p, err))
 		}
 	}
 
 	if purge {
-		if err := os.RemoveAll(defaultInstallRoot); err != nil {
-			warnings = append(warnings, fmt.Sprintf("remove %s: %v", defaultInstallRoot, err))
+		if err := deps.removeAll(deps.installRoot); err != nil {
+			warnings = append(warnings, fmt.Sprintf("remove %s: %v", deps.installRoot, err))
 		} else {
-			fmt.Printf("Removed %s\n", defaultInstallRoot)
+			fmt.Printf("Removed %s\n", deps.installRoot)
 		}
 	} else {
-		os.Remove(defaultMetaPath)
-		fmt.Printf("Config preserved under %s\n", defaultInstallRoot)
+		deps.remove(deps.metaPath)
+		fmt.Printf("Config preserved under %s\n", deps.installRoot)
 	}
 
 	if len(warnings) > 0 {
@@ -789,8 +879,28 @@ func parsePositiveInt(raw string, field string) (int, error) {
 	return value, nil
 }
 
+func normalizePanelURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return trimmed
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = strings.TrimRight(u.RawPath, "/")
+	return u.String()
+}
+
 func removeBinding(panelURL string, nodeID int, machineID int, instanceID string) error {
-	root, err := loadWritableRootConfig(defaultConfigPath)
+	return removeBindingAt(defaultConfigPath, defaultCredentialsPath, defaultMetaPath, manageService, panelURL, nodeID, machineID, instanceID)
+}
+
+func removeBindingAt(configPath, credentialsPath, metaPath string, svcFn func(string, ...string) error, panelURL string, nodeID int, machineID int, instanceID string) error {
+	root, err := loadWritableRootConfig(configPath)
 	if err != nil {
 		return err
 	}
@@ -799,6 +909,7 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 		return errors.New("no instances configured")
 	}
 
+	targetPanel := normalizePanelURL(panelURL)
 	kept := make([]config.Config, 0, len(instances))
 	removed := make([]config.Config, 0, 1)
 	for _, inst := range instances {
@@ -813,7 +924,7 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 			continue
 		}
 
-		samePanel := strings.TrimSpace(inst.Panel.URL) == strings.TrimSpace(panelURL)
+		samePanel := normalizePanelURL(inst.Panel.URL) == targetPanel
 		if !samePanel {
 			kept = append(kept, inst)
 			continue
@@ -874,16 +985,18 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 		root.Config.Machine = nil
 		root.Config.Nodes = nil
 		root.Config.Standalone = nil
-		if err := writeRootConfig(defaultConfigPath, root); err != nil {
+		if err := writeRootConfig(configPath, root); err != nil {
 			return err
 		}
-		if err := pruneCredentialKeys(defaultCredentialsPath, removed, nil); err != nil {
+		if err := pruneCredentialKeys(credentialsPath, removed, nil); err != nil {
 			return err
 		}
-		if err := writeInstallMeta(defaultMetaPath, root); err != nil {
+		if err := writeInstallMeta(metaPath, root); err != nil {
 			return err
 		}
-		manageService("stop")
+		if svcFn != nil {
+			svcFn("stop")
+		}
 		fmt.Printf("removed %d binding(s)\n", len(removed))
 		fmt.Println("All bindings removed. Service stopped.")
 		fmt.Println("Use 'xbctl bind add-node/add-machine' to add a new binding, or 'xbctl uninstall' to fully uninstall.")
@@ -897,17 +1010,19 @@ func removeBinding(panelURL string, nodeID int, machineID int, instanceID string
 	}
 	root.Instances = kept
 	// Preserve top-level shared settings (log, kernel, etc.) — instances inherit from these.
-	if err := writeRootConfig(defaultConfigPath, root); err != nil {
+	if err := writeRootConfig(configPath, root); err != nil {
 		return err
 	}
-	if err := pruneCredentialKeys(defaultCredentialsPath, removed, kept); err != nil {
+	if err := pruneCredentialKeys(credentialsPath, removed, kept); err != nil {
 		return err
 	}
-	if err := writeInstallMeta(defaultMetaPath, root); err != nil {
+	if err := writeInstallMeta(metaPath, root); err != nil {
 		return err
 	}
-	if err := manageService("restart"); err != nil {
-		return err
+	if svcFn != nil {
+		if err := svcFn("restart"); err != nil {
+			return err
+		}
 	}
 	fmt.Printf("removed %d binding(s)\n", len(removed))
 	return nil
@@ -1140,6 +1255,9 @@ func writeInstallMeta(path string, root *config.RootConfig) error {
 }
 
 func instanceMode(inst config.Config) string {
+	if inst.IsStandalone() {
+		return "standalone"
+	}
 	if inst.IsMachineMode() {
 		return "machine"
 	}
@@ -1147,20 +1265,30 @@ func instanceMode(inst config.Config) string {
 }
 
 func collectInstanceRows() ([]instanceRow, error) {
-	rows, err := collectRowsFromMeta()
+	return collectInstanceRowsWith(collectRowsFromMeta, collectRowsFromConfig)
+}
+
+// collectInstanceRowsWith 优先使用元数据，并在其不可用时回退到配置。
+func collectInstanceRowsWith(meta, config func() ([]instanceRow, error)) ([]instanceRow, error) {
+	rows, err := meta()
 	if err == nil && len(rows) > 0 {
 		return rows, nil
 	}
-	return collectRowsFromConfig()
+	return config()
 }
 
 func collectRowsFromMeta() ([]instanceRow, error) {
-	meta, err := loadInstallMeta(defaultMetaPath)
+	return collectRowsFromMetaAt(defaultMetaPath, systemctlState, healthStatus)
+}
+
+// collectRowsFromMetaAt 从指定元数据路径收集实例状态，并通过回调隔离服务探测。
+func collectRowsFromMetaAt(path string, serviceProbe, healthProbe func() string) ([]instanceRow, error) {
+	meta, err := loadInstallMeta(path)
 	if err != nil {
 		return nil, err
 	}
-	serviceStatus := systemctlState()
-	healthStatus := healthStatus()
+	serviceStatus := serviceProbe()
+	healthStatus := healthProbe()
 	rows := make([]instanceRow, 0, len(meta.Instances))
 	for _, inst := range meta.Instances {
 		rows = append(rows, instanceRow{
@@ -1177,13 +1305,18 @@ func collectRowsFromMeta() ([]instanceRow, error) {
 }
 
 func collectRowsFromConfig() ([]instanceRow, error) {
-	root, err := loadWritableRootConfig(defaultConfigPath)
+	return collectRowsFromConfigAt(defaultConfigPath, systemctlState, healthStatus)
+}
+
+// collectRowsFromConfigAt 从指定配置路径收集实例状态，并通过回调隔离服务探测。
+func collectRowsFromConfigAt(path string, serviceProbe, healthProbe func() string) ([]instanceRow, error) {
+	root, err := loadWritableRootConfig(path)
 	if err != nil {
 		return nil, err
 	}
 	instances := normalizeRootInstances(root)
-	serviceStatus := systemctlState()
-	healthStatus := healthStatus()
+	serviceStatus := serviceProbe()
+	healthStatus := healthProbe()
 	rows := make([]instanceRow, 0, len(instances))
 	for _, inst := range instances {
 		id := inst.InstanceID
@@ -1193,9 +1326,6 @@ func collectRowsFromConfig() ([]instanceRow, error) {
 			}
 		}
 		mode := instanceMode(inst)
-		if inst.IsStandalone() {
-			mode = "standalone"
-		}
 		instCopy := inst
 		rows = append(rows, instanceRow{
 			ID:      id,
@@ -1228,18 +1358,24 @@ func printRows(rows []instanceRow, output string) error {
 }
 
 func systemctlState() string {
-	backend, err := serviceBackend()
+	return systemctlStateWith(serviceBackend, func(name string, args ...string) ([]byte, error) {
+		return exec.Command(name, args...).CombinedOutput()
+	})
+}
+
+// systemctlStateWith 注入后端检测和命令执行，供隔离测试使用。
+func systemctlStateWith(backendFunc func() (string, error), run func(string, ...string) ([]byte, error)) string {
+	backend, err := backendFunc()
 	if err != nil {
 		return "unknown"
 	}
 	if backend == "openrc" {
-		if exec.Command("rc-service", openRCName, "status").Run() == nil {
+		if _, err := run("rc-service", openRCName, "status"); err == nil {
 			return "active"
 		}
 		return "inactive"
 	}
-	cmd := exec.Command("systemctl", "is-active", serviceName)
-	out, err := cmd.CombinedOutput()
+	out, err := run("systemctl", "is-active", serviceName)
 	state := strings.TrimSpace(string(out))
 	if state != "" {
 		return state
@@ -1255,17 +1391,22 @@ func healthStatus() string {
 }
 
 func instanceAwareHealth() string {
+	return instanceAwareHealthAt(defaultConfigPath, defaultMetaPath)
+}
+
+// instanceAwareHealthAt 使用指定配置和元数据路径检查本地健康端点。
+func instanceAwareHealthAt(configPath, metaPath string) string {
 	// Match xboard-node & runConfigHealthPort: when instances are configured,
 	// only instances[0].HealthPort is served; otherwise fall back to top-level HealthPort.
 	port := 0
-	if root, err := loadWritableRootConfig(defaultConfigPath); err == nil {
+	if root, err := loadWritableRootConfig(configPath); err == nil {
 		instances := normalizeRootInstances(root)
 		if len(instances) > 0 {
 			port = instances[0].HealthPort
 		} else {
 			port = root.HealthPort
 		}
-	} else if meta, err := loadInstallMeta(defaultMetaPath); err == nil && len(meta.Instances) > 0 {
+	} else if meta, err := loadInstallMeta(metaPath); err == nil && len(meta.Instances) > 0 {
 		port = meta.Instances[0].HealthPort
 	}
 	if port <= 0 {
@@ -1311,6 +1452,16 @@ func latestInstanceID(instances []*config.Config) string {
 }
 
 func regenerateServiceFile() error {
+	return regenerateServiceFileWith(writeServiceFile)
+}
+
+// regenerateServiceFileWith 注入写入操作，避免测试改动系统服务文件。
+func regenerateServiceFileWith(write func(string) error) error {
+	return write(serviceFilePath)
+}
+
+// writeServiceFile 将服务定义写入指定路径，生产环境仍使用原有路径。
+func writeServiceFile(path string) error {
 	unit := fmt.Sprintf(`[Unit]
 Description=Xboard Node Backend
 Documentation=https://github.com/coder6380/Xboard-Node
@@ -1332,7 +1483,7 @@ StandardError=journal
 [Install]
 WantedBy=multi-user.target
 `, defaultInstallRoot, defaultCredentialsPath, defaultBinaryPath, defaultConfigPath)
-	return os.WriteFile(serviceFilePath, []byte(unit), 0o644)
+	return os.WriteFile(path, []byte(unit), 0o644)
 }
 
 func machineIDPtr(cfg *config.Config) *int {
@@ -1540,8 +1691,14 @@ func runConfigInit(args []string) error {
 	if mode == "" {
 		return errors.New("--mode is required (node or machine)")
 	}
+	if mode != "node" && mode != "machine" {
+		return fmt.Errorf("unsupported --mode: %s (must be node or machine)", mode)
+	}
 	if panelURL == "" {
 		return errors.New("--panel-url is required")
+	}
+	if token == "" {
+		return errors.New("--token is required")
 	}
 	if mode == "node" && nodeID <= 0 {
 		return errors.New("--node-id is required for node mode")
@@ -1657,22 +1814,19 @@ func runConfigInit(args []string) error {
 	replaced := false
 	for i, existing := range instances {
 		if existing.InstanceID == instanceID {
+			if i > 0 {
+				inst.HealthPort = 0
+			}
 			instances[i] = inst
 			replaced = true
 			break
 		}
 	}
 	if !replaced {
-		// xboard-node serves /healthz on instances[0].HealthPort and ValidateStartupLayout
-		// rejects duplicate health_port values across instances. Clear conflicting
-		// health_port when appending a subsequent instance.
-		if inst.HealthPort > 0 && len(instances) > 0 {
-			for _, existing := range instances {
-				if existing.HealthPort == inst.HealthPort || existing.HealthPort > 0 {
-					inst.HealthPort = 0
-					break
-				}
-			}
+		// xboard-node serves /healthz on instances[0].HealthPort only; clear
+		// health_port when appending a subsequent instance (even if instances[0] disabled it).
+		if len(instances) > 0 {
+			inst.HealthPort = 0
 		}
 		instances = append(instances, inst)
 	}
@@ -1753,8 +1907,13 @@ func mergeCredentials(srcPath, dstPath, key, value string) error {
 // version and latest-instance-ID. When latestID is empty, the last
 // instance in the config is used (backward compat with writeInstallMeta).
 func writeInstallMetaVersioned(path string, root *config.RootConfig, ver, latestID string) error {
+	ver = strings.TrimSpace(ver)
 	if ver == "" {
-		ver = "unknown"
+		if meta, err := loadInstallMeta(path); err == nil && strings.TrimSpace(meta.Version) != "" {
+			ver = strings.TrimSpace(meta.Version)
+		} else {
+			ver = "unknown"
+		}
 	}
 	instances := normalizeRootInstances(root)
 	items := make([]instanceSummary, 0, len(instances))

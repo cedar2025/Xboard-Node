@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"time"
@@ -28,6 +30,14 @@ import (
 // drainTimeout is how long stop() waits for in-flight connections to finish
 // naturally after closing all listen sockets, before hard-killing them.
 const drainTimeout = 5 * time.Second
+
+// ensureCacheFileDirectory 仅在启用缓存时创建缓存文件的父目录。
+func ensureCacheFileDirectory(enabled bool, path string) error {
+	if !enabled || path == "" {
+		return nil
+	}
+	return os.MkdirAll(filepath.Dir(path), 0o755)
+}
 
 // SingBox implements kernel.Kernel by embedding sing-box as a Go library.
 //
@@ -95,6 +105,10 @@ func (s *SingBox) Protocols() []string {
 }
 
 func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	if len(users) == 0 {
+		return fmt.Errorf("cannot start sing-box with empty user list")
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -113,6 +127,13 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	if err != nil {
 		cancel()
 		return fmt.Errorf("parse sing-box options: %w", err)
+	}
+
+	if opts.Experimental != nil && opts.Experimental.CacheFile != nil {
+		if err := ensureCacheFileDirectory(opts.Experimental.CacheFile.Enabled, opts.Experimental.CacheFile.Path); err != nil {
+			cancel()
+			return fmt.Errorf("create cache_file directory: %w", err)
+		}
 	}
 
 	// Save old state before creating the new instance.
@@ -222,6 +243,9 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 
 	if s.box == nil {
 		return fmt.Errorf("not running")
+	}
+	if len(users) == 0 {
+		return fmt.Errorf("cannot reload sing-box with empty user list")
 	}
 
 	cfgMap := buildConfig(s.cfg, nodeConfig, users, tls)
@@ -382,34 +406,34 @@ func (s *SingBox) stop() {
 		return
 	}
 
-	// Step 1: close all listen sockets so no new connections are accepted.
-	// im.Close() sets m.started=false so the subsequent box.Close() call is a no-op
-	// for inbounds (avoids double-close), but box.Close() still tears down routers
-	// and outbounds.
-	if im := service.FromContext[adapter.InboundManager](s.ctx); im != nil {
-		_ = im.Close()
-	}
-
-	// Step 2: wait for in-flight connections to drain naturally (best-effort).
-	if s.connTracker != nil {
-		deadline := time.Now().Add(drainTimeout)
-		for time.Now().Before(deadline) {
-			if s.connTracker.ActiveCount() == 0 {
-				break
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-	}
-
-	// Step 3: hard-close everything that is still open.
-	s.box.Close()
-	s.box = nil
 	if s.cancel != nil {
+		// Step 1: close all listen sockets so no new connections are accepted.
+		// im.Close() sets m.started=false so the subsequent box.Close() call is a no-op
+		// for inbounds (avoids double-close), but box.Close() still tears down routers
+		// and outbounds.
+		if im := service.FromContext[adapter.InboundManager](s.ctx); im != nil {
+			_ = im.Close()
+		}
+
+		// Step 2: wait for in-flight connections to drain naturally (best-effort).
+		if s.connTracker != nil {
+			deadline := time.Now().Add(drainTimeout)
+			for time.Now().Before(deadline) {
+				if s.connTracker.ActiveCount() == 0 {
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+
+		// Step 3: hard-close everything that is still open.
+		s.box.Close()
 		s.cancel()
 		s.cancel = nil
+		s.connTracker = nil
 	}
+	s.box = nil
 	s.ctx = nil
-	s.connTracker = nil
 	s.trackerRegistered = false
 }
 
@@ -434,12 +458,14 @@ func (s *SingBox) IsRunning() bool {
 	return s.box != nil
 }
 
-// connTrackerLocked returns the connTracker under a read-optimised lock.
+// connTrackerSafe returns the connTracker when the kernel is running.
 func (s *SingBox) connTrackerSafe() *ConnTracker {
 	s.mu.Lock()
-	ct := s.connTracker
-	s.mu.Unlock()
-	return ct
+	defer s.mu.Unlock()
+	if s.box == nil {
+		return nil
+	}
+	return s.connTracker
 }
 
 // SetSpeedLimitFunc configures per-user bandwidth throttling.
@@ -513,6 +539,9 @@ func (s *SingBox) AddUsers(users []model.UserSpec) (int, error) {
 	var toAdd []model.UserSpec
 	for _, u := range users {
 		if idx, dup := existing[u.ID]; dup {
+			if merged[idx].UUID != u.UUID {
+				return 0, fmt.Errorf("user %d UUID changed; use UpdateUsers", u.ID)
+			}
 			merged[idx] = u // refresh properties (e.g. speed/device limits)
 		} else {
 			toAdd = append(toAdd, u)
@@ -532,6 +561,9 @@ func (s *SingBox) AddUsers(users []model.UserSpec) (int, error) {
 		return 0, err
 	}
 	s.users = merged
+	if s.connTracker != nil {
+		s.connTracker.SetUserMap(buildUserMap(merged))
+	}
 	return len(toAdd), nil
 }
 
@@ -561,6 +593,18 @@ func (s *SingBox) RemoveUsers(users []model.UserSpec) (int, error) {
 		s.mu.Unlock()
 		return 0, nil
 	}
+	if len(kept) == 0 {
+		ct := s.connTracker
+		s.users = nil
+		s.stop()
+		s.mu.Unlock()
+		if ct != nil {
+			for _, uuid := range removedUUIDs {
+				ct.CloseByUUID(uuid)
+			}
+		}
+		return len(removedUUIDs), nil
+	}
 
 	if err := s.reloadInboundsLocked(kept); err != nil {
 		s.mu.Unlock()
@@ -568,6 +612,9 @@ func (s *SingBox) RemoveUsers(users []model.UserSpec) (int, error) {
 	}
 	s.users = kept
 	ct := s.connTracker
+	if ct != nil {
+		ct.SetUserMap(buildUserMap(kept))
+	}
 	s.mu.Unlock()
 
 	if ct != nil {
@@ -590,6 +637,19 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 	toAdd, toRemove := kernel.UserDiff(s.users, users)
 	added, removed = len(toAdd), len(toRemove)
 
+	if len(users) == 0 {
+		ct := s.connTracker
+		s.users = nil
+		s.stop()
+		s.mu.Unlock()
+		if ct != nil {
+			for _, u := range toRemove {
+				ct.CloseByUUID(u.UUID)
+			}
+		}
+		return added, removed, nil
+	}
+
 	if added == 0 && removed == 0 {
 		// Only limits may have changed — update tracker map.
 		if s.connTracker != nil {
@@ -606,6 +666,9 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 	}
 	s.users = users
 	ct := s.connTracker
+	if ct != nil {
+		ct.SetUserMap(buildUserMap(users))
+	}
 	s.mu.Unlock()
 
 	if ct != nil {
@@ -706,6 +769,7 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 		_ = im.Remove(tag)
 		logger := nopFactory.NewLogger(fmt.Sprintf("inbound/%s[%s]", inb.Type, tag))
 		if err := im.Create(s.ctx, router, logger, tag, inb.Type, inb.Options); err != nil {
+			s.stop()
 			return fmt.Errorf("recreate inbound %s: %w", tag, err)
 		}
 	}

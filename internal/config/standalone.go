@@ -111,6 +111,9 @@ func (c *Config) validateStandalone() error {
 	if c.Standalone == nil {
 		return fmt.Errorf("standalone config is required when standalone mode is enabled")
 	}
+	if c.IsMachineMode() {
+		return fmt.Errorf("standalone mode and machine mode are mutually exclusive")
+	}
 	if len(c.Nodes) > 0 {
 		return fmt.Errorf("standalone mode does not support top-level 'nodes'")
 	}

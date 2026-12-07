@@ -4,10 +4,12 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/model"
 	panelapi "github.com/cedar2025/xboard-node/internal/panel"
 )
 
@@ -154,5 +156,63 @@ func TestTranslateWSEventRejectsUnsupportedProtocolForKernel(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), `translate node config: validate custom outbounds: custom_outbounds[0].protocol "hysteria2" is not supported by kernel "xray"`) {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestTranslateWSEventEventTypes(t *testing.T) {
+	user := panelapi.User{ID: 17, UUID: "user-uuid", SpeedLimit: 50, DeviceLimit: 3}
+	wantUser := model.UserSpec{ID: 17, UUID: "user-uuid", SpeedLimit: 50, DeviceLimit: 3}
+	tests := []struct {
+		name  string
+		input panelapi.WSEvent
+		want  Event
+	}{
+		{name: "users", input: panelapi.WSEvent{Type: panelapi.WSEventSyncUsers, Users: []panelapi.User{user}}, want: Event{Type: EventSyncUsers, Users: []model.UserSpec{wantUser}}},
+		{name: "delta add", input: panelapi.WSEvent{Type: panelapi.WSEventSyncUserDelta, DeltaAction: "add", DeltaUsers: []panelapi.User{user}}, want: Event{Type: EventSyncUserDelta, DeltaAction: "add", DeltaUsers: []model.UserSpec{wantUser}}},
+		{name: "delta remove", input: panelapi.WSEvent{Type: panelapi.WSEventSyncUserDelta, DeltaAction: "remove", DeltaUsers: []panelapi.User{user}}, want: Event{Type: EventSyncUserDelta, DeltaAction: "remove", DeltaUsers: []model.UserSpec{wantUser}}},
+		{name: "devices", input: panelapi.WSEvent{Type: panelapi.WSEventSyncDevices, DeviceUsers: map[int][]string{17: {"192.0.2.1", "2001:db8::1"}}}, want: Event{Type: EventSyncDevices, DeviceUsers: map[int][]string{17: {"192.0.2.1", "2001:db8::1"}}}},
+		{name: "nodes passthrough", input: panelapi.WSEvent{Type: panelapi.WSEventSyncNodes}, want: Event{Type: EventType(panelapi.WSEventSyncNodes)}},
+		{name: "report passthrough", input: panelapi.WSEvent{Type: panelapi.WSEventReportDevices}, want: Event{Type: EventType(panelapi.WSEventReportDevices)}},
+		{name: "unknown passthrough", input: panelapi.WSEvent{Type: "future.event"}, want: Event{Type: "future.event"}},
+		{name: "nil slices", input: panelapi.WSEvent{Type: panelapi.WSEventSyncUsers}, want: Event{Type: EventSyncUsers}},
+		{name: "empty slices", input: panelapi.WSEvent{Type: panelapi.WSEventSyncUsers, Users: []panelapi.User{}, DeltaUsers: []panelapi.User{}}, want: Event{Type: EventSyncUsers, Users: []model.UserSpec{}, DeltaUsers: []model.UserSpec{}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := TranslateWSEvent(tt.input, config.KernelConfig{})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("got %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestTranslateWSEventConfigIsolationAndError(t *testing.T) {
+	input := panelapi.WSEvent{Type: panelapi.WSEventSyncConfig, Config: &panelapi.NodeConfig{
+		Protocol: "shadowsocks", ServerPort: 8388, ListenIP: "127.0.0.1",
+		NetworkSettings: map[string]interface{}{"path": "/original"},
+	}}
+	got, err := TranslateWSEvent(input, config.KernelConfig{Type: "singbox"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	input.Config.NetworkSettings["path"] = "/changed"
+	if got.Config.NetworkSettings["path"] != "/original" {
+		t.Fatalf("translated config mutated with input: %#v", got.Config.NetworkSettings)
+	}
+
+	badInput := panelapi.WSEvent{
+		Type: panelapi.WSEventSyncConfig,
+		Config: &panelapi.NodeConfig{Protocol: "shadowsocks", ServerPort: 8388, CustomOutbounds: []panelapi.OutboundConfig{
+			{Tag: "proxy", Protocol: "socks", ProxyTag: "missing", Settings: map[string]any{"server": "192.0.2.2", "server_port": 1080}},
+		}},
+		Users: []panelapi.User{{ID: 17}},
+	}
+	badGot, err := TranslateWSEvent(badInput, config.KernelConfig{Type: "singbox"})
+	if err == nil || !reflect.DeepEqual(badGot, Event{}) {
+		t.Fatalf("expected zero event and error, got (%#v, %v)", badGot, err)
 	}
 }

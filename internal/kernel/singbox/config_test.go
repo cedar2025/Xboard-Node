@@ -1016,3 +1016,62 @@ func TestBuildRoutes_PanelGeoAndBareIPAndDNS(t *testing.T) {
 		t.Fatalf("missing expected compiled rules: foundIP=%v foundRS=%v foundDNS=%v rules=%#v", foundIP, foundRS, foundDNS, allRules)
 	}
 }
+
+func TestApplyTransport_WSExplicitNullHost(t *testing.T) {
+	nc := &model.NodeSpec{
+		Protocol:   "vmess",
+		ServerPort: 80,
+		Network:    "ws",
+		NetworkSettings: map[string]any{
+			"path": "/ws",
+			"host": nil,
+		},
+	}
+	inbound := buildInbound(nc, testUsers, kernel.TLSCert{})
+	transport := inbound["transport"].(M)
+	if _, hasHeaders := transport["headers"]; hasHeaders {
+		t.Fatalf("expected no headers when host is explicit nil, got %#v", transport["headers"])
+	}
+}
+
+func TestBuildRealityConfig_ExplicitNullShortID(t *testing.T) {
+	tls := buildRealityConfig(&model.NodeSpec{
+		TLS: 2,
+		TLSSettings: map[string]any{
+			"short_id": []any{nil, "ab12"},
+		},
+	})
+	ids := tls["reality"].(M)["short_id"].([]string)
+	if len(ids) != 1 || ids[0] != "ab12" {
+		t.Fatalf("short_id = %#v, want [ab12]", ids)
+	}
+}
+
+func TestBuildTLSAndGRPC_IgnoresExplicitNull(t *testing.T) {
+	hy := buildInbound(&model.NodeSpec{
+		Protocol:   "hysteria2",
+		ServerPort: 443,
+		TLSSettings: map[string]any{
+			"alpn": nil,
+		},
+	}, testUsers, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
+	hyTLS := hy["tls"].(M)
+	alpn, ok := hyTLS["alpn"].([]string)
+	if !ok || len(alpn) != 1 || alpn[0] != "h3" {
+		t.Fatalf("hysteria2 alpn = %#v, want [h3] when tls_settings.alpn is nil", hyTLS["alpn"])
+	}
+
+	grpcInbound := buildInbound(&model.NodeSpec{
+		Protocol:   "vless",
+		ServerPort: 443,
+		Network:    "grpc",
+		NetworkSettings: map[string]any{
+			"serviceName":  nil,
+			"service_name": "fallback-svc",
+		},
+	}, testUsers, kernel.TLSCert{})
+	tr := grpcInbound["transport"].(M)
+	if tr["service_name"] != "fallback-svc" {
+		t.Fatalf("grpc service_name = %#v, want fallback-svc", tr["service_name"])
+	}
+}
