@@ -56,7 +56,7 @@ sudo bash install.sh --mode node --panel https://panel.example.com --token TOKEN
 sudo bash install.sh --mode machine --panel https://panel.example.com --token MACHINE_TOKEN --machine-id 1
 ```
 
-The default kernel is `singbox`; use `--kernel xray` to select Xray. Use `--version v2.0.1` to select a published Release. The health-check port defaults to `65530`; use `--health-port 0` to disable it. For other options:
+The default kernel is `singbox`; use `--kernel xray` to select Xray. Use `--version v3.0.0` to select a published Release. The health-check port defaults to `65530`; use `--health-port 0` to disable it. For other options:
 
 ```bash
 bash install.sh help
@@ -78,7 +78,7 @@ xbctl list
 xbctl service logs
 ```
 
-`xbctl service logs` follows the logs by default; press `Ctrl+C` to exit. The `/healthz` endpoint indicates process liveness only, not node readiness or panel connectivity. Instances share a service, and `xbctl health` may choose a different port from the actual listener in some multi-instance configurations.
+`xbctl service logs` follows the logs by default; press `Ctrl+C` to exit. Multiple instances share a single process, and `/healthz` listens on the first instance's `health_port` (disabled when set to `0`); it indicates process liveness only, not node readiness or panel connectivity.
 
 ## Docker deployment
 
@@ -172,29 +172,32 @@ Key paths:
 | --- | --- |
 | Program and CLI | `/usr/local/bin/xboard-node`, `/usr/local/bin/xbctl` |
 | Configuration, credentials, metadata | `/etc/xboard-node/config.yml`, `credentials.env`, `install-meta.json` |
-| Instances and installer backups | `/etc/xboard-node/instances/`, `/etc/xboard-node/backups/` |
 | systemd service | `/etc/systemd/system/xboard-node.service` |
 | OpenRC service and log | `/etc/init.d/xboard-node`, `/var/log/xboard-node.log` |
 
 ## Upgrade and uninstall
 
-Back up configuration, credentials and data before upgrading. The downloaded installer regenerates the service file and checks health after restarting:
+Back up configuration, credentials and data before upgrading. For routine online upgrades, `xbctl` is recommended (includes version checks, rollback on failure, service restart and metadata updates):
+
+```bash
+sudo xbctl upgrade
+```
+
+```bash
+sudo xbctl upgrade --version v3.0.0
+```
+
+You can also run `install.sh upgrade`; online upgrades delegate directly to `xbctl upgrade`, while passing local binaries via `--binary` / `--xbctl-binary` (or running without `xbctl` installed) replaces binaries via the script, regenerates the service file and checks health:
 
 ```bash
 sudo bash install.sh upgrade
 ```
 
 ```bash
-sudo bash install.sh upgrade --version v2.0.1
+sudo bash install.sh upgrade --version v3.0.0
 ```
 
-Alternatively, `xbctl` upgrades the binaries and restarts the service, but does not regenerate the service file or perform an HTTP health check:
-
-```bash
-sudo xbctl upgrade
-```
-
-Uninstallation keeps configuration, credentials and backups under `/etc/xboard-node` by default and asks for confirmation:
+Uninstallation keeps configuration and credentials under `/etc/xboard-node` by default and asks for confirmation:
 
 ```bash
 sudo xbctl uninstall

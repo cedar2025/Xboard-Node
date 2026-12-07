@@ -56,7 +56,7 @@ sudo bash install.sh --mode node --panel https://panel.example.com --token TOKEN
 sudo bash install.sh --mode machine --panel https://panel.example.com --token MACHINE_TOKEN --machine-id 1
 ```
 
-安装器默认使用 `singbox`，可通过 `--kernel xray` 切换；`--version v2.0.1` 可选择指定 Release。健康检查端口默认为 `65530`，使用 `--health-port 0` 可禁用。其他选项请运行：
+安装器默认使用 `singbox`，可通过 `--kernel xray` 切换；`--version v3.0.0` 可选择指定 Release。健康检查端口默认为 `65530`，使用 `--health-port 0` 可禁用。其他选项请运行：
 
 ```bash
 bash install.sh help
@@ -78,7 +78,7 @@ xbctl list
 xbctl service logs
 ```
 
-`xbctl service logs` 默认持续输出日志，可按 `Ctrl+C` 退出。健康检查的 `/healthz` 仅表示进程存活，不保证节点就绪或已连接面板。多实例共享服务，`xbctl health` 的端口选择在某些多实例配置下可能与实际监听端口不一致。
+`xbctl service logs` 默认持续输出日志，可按 `Ctrl+C` 退出。多实例共享同一个主进程，`/healthz` 监听在首个实例的 `health_port`（设为 `0` 时禁用），仅表示进程存活，不保证各节点已就绪或已连接面板。
 
 ## Docker 部署
 
@@ -172,29 +172,32 @@ systemd 日志由 journal 管理。OpenRC 日志保存在 `/var/log/xboard-node.
 | --- | --- |
 | 程序与管理工具 | `/usr/local/bin/xboard-node`、`/usr/local/bin/xbctl` |
 | 配置、凭据、元数据 | `/etc/xboard-node/config.yml`、`credentials.env`、`install-meta.json` |
-| 实例与安装备份 | `/etc/xboard-node/instances/`、`/etc/xboard-node/backups/` |
 | systemd 服务 | `/etc/systemd/system/xboard-node.service` |
 | OpenRC 服务与日志 | `/etc/init.d/xboard-node`、`/var/log/xboard-node.log` |
 
 ## 升级与卸载
 
-升级前备份配置、凭据和数据。使用下载的安装脚本升级，会重新生成服务文件并在重启后检查健康状态：
+升级前建议先备份配置、凭据和数据。日常在线升级推荐直接使用 `xbctl`（内置版本校验、失败回滚、重启服务及元信息更新）：
+
+```bash
+sudo xbctl upgrade
+```
+
+```bash
+sudo xbctl upgrade --version v3.0.0
+```
+
+也可以通过下载的安装脚本执行升级；在线升级会自动委托给 `xbctl upgrade`，若通过 `--binary` / `--xbctl-binary` 传入本地二进制（或本机未安装 `xbctl`），则会使用脚本替换二进制、更新服务文件并检查健康状态：
 
 ```bash
 sudo bash install.sh upgrade
 ```
 
 ```bash
-sudo bash install.sh upgrade --version v2.0.1
+sudo bash install.sh upgrade --version v3.0.0
 ```
 
-也可以使用 `xbctl` 升级；该方式更新二进制并重启服务，但不会重新生成服务文件或执行 HTTP 健康检查：
-
-```bash
-sudo xbctl upgrade
-```
-
-卸载默认保留 `/etc/xboard-node` 中的配置、凭据和备份，并要求确认：
+卸载默认保留 `/etc/xboard-node` 中的配置与凭据，并要求确认：
 
 ```bash
 sudo xbctl uninstall
