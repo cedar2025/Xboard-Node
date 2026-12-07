@@ -34,6 +34,7 @@ var ipPool = sync.Pool{
 type userStats struct {
 	upload   atomic.Int64
 	download atomic.Int64
+	limiter  atomic.Pointer[rate.Limiter]
 
 	mu        sync.RWMutex   // RWMutex for concurrent reads
 	ips       map[string]int // sourceIP → refcount (number of active conns from that IP)
@@ -157,7 +158,39 @@ func NewConnTracker(_ int) *ConnTracker {
 
 // SetSpeedLimitFunc configures the per-user speed limit lookup.
 func (t *ConnTracker) SetSpeedLimitFunc(fn func(uuid string) *rate.Limiter) {
-	t.speedLimitFunc.Store(&fn)
+	if fn == nil {
+		t.speedLimitFunc.Store(nil)
+	} else {
+		t.speedLimitFunc.Store(&fn)
+	}
+	t.RefreshSpeedLimiters()
+}
+
+// RefreshSpeedLimiters updates each user's atomic limiter pointer from
+// speedLimitFunc so active long-lived connections immediately pick up dynamic
+// 0 → >0 and >0 → 0 → >0 speed limit changes without reconnecting.
+func (t *ConnTracker) RefreshSpeedLimiters() {
+	slf := t.speedLimitFunc.Load()
+	t.usersMu.RLock()
+	type entry struct {
+		uuid string
+		us   *userStats
+	}
+	entries := make([]entry, 0, len(t.uuidMap))
+	for uuid, uid := range t.uuidMap {
+		if us, ok := t.users[uid]; ok && us != nil {
+			entries = append(entries, entry{uuid: uuid, us: us})
+		}
+	}
+	t.usersMu.RUnlock()
+
+	for _, e := range entries {
+		if slf == nil {
+			e.us.limiter.Store(nil)
+		} else {
+			e.us.limiter.Store((*slf)(e.uuid))
+		}
+	}
 }
 
 // SetDeviceLimitFunc configures the per-user device limit lookup for gate-keeping.
@@ -180,6 +213,7 @@ func (t *ConnTracker) SetUserMap(m map[string]int) {
 	}
 	t.idToUUID = idToUUID
 	t.usersMu.Unlock()
+	t.RefreshSpeedLimiters()
 }
 
 // resolveUser resolves either a UUID or a numeric user ID string (used by naive
@@ -246,7 +280,12 @@ func (t *ConnTracker) RoutedConnection(
 
 	var lim *rate.Limiter
 	if slf := t.speedLimitFunc.Load(); slf != nil {
-		lim = (*slf)(uuid)
+		resolved := (*slf)(uuid)
+		if us != nil {
+			us.limiter.Store(resolved)
+		} else {
+			lim = resolved
+		}
 	}
 
 	wrapped := &trackedConn{
@@ -288,7 +327,12 @@ func (t *ConnTracker) RoutedPacketConnection(
 
 	var lim *rate.Limiter
 	if slf := t.speedLimitFunc.Load(); slf != nil {
-		lim = (*slf)(uuid)
+		resolved := (*slf)(uuid)
+		if us != nil {
+			us.limiter.Store(resolved)
+		} else {
+			lim = resolved
+		}
 	}
 
 	wrapped := &trackedPacketConn{
@@ -617,9 +661,18 @@ type trackedConn struct {
 	closed   atomic.Bool
 }
 
+func (c *trackedConn) currentLimiter() *rate.Limiter {
+	if c.us != nil {
+		if lim := c.us.limiter.Load(); lim != nil {
+			return lim
+		}
+	}
+	return c.limiter
+}
+
 func (c *trackedConn) Read(b []byte) (int, error) {
-	if c.limiter != nil {
-		if burst := c.limiter.Burst(); burst > 0 && len(b) > burst {
+	if lim := c.currentLimiter(); lim != nil {
+		if burst := lim.Burst(); burst > 0 && len(b) > burst {
 			b = b[:burst]
 		}
 	}
@@ -628,8 +681,8 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 		if c.us != nil {
 			c.us.upload.Add(int64(n)) // 从入站读取 = 用户上传
 		}
-		if c.limiter != nil {
-			if waitErr := waitRateLimit(c.ctx, c.limiter, n); waitErr != nil {
+		if lim := c.currentLimiter(); lim != nil {
+			if waitErr := waitRateLimit(c.ctx, lim, n); waitErr != nil {
 				return n, waitErr
 			}
 		}
@@ -639,8 +692,8 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 
 func (c *trackedConn) Write(b []byte) (int, error) {
 	// Apply rate limiting before write (waitRateLimit chunks by Burst without truncating b).
-	if c.limiter != nil {
-		if err := waitRateLimit(c.ctx, c.limiter, len(b)); err != nil {
+	if lim := c.currentLimiter(); lim != nil {
+		if err := waitRateLimit(c.ctx, lim, len(b)); err != nil {
 			return 0, err
 		}
 	}
@@ -663,14 +716,14 @@ func (c *trackedConn) Close() error {
 }
 
 // makeCountFunc builds a CountFunc for zero-copy byte counting via sing's
-// ReadCounter/WriteCounter unwrap interfaces.
+// ReadCounter/WriteCounter unwrap interfaces, checking the user's current
+// atomic limiter so dynamic speed-limit updates apply to active connections.
 func (c *trackedConn) makeCountFunc(counter *atomic.Int64) N.CountFunc {
-	if c.limiter == nil {
-		return func(n int64) { counter.Add(n) }
-	}
 	return func(n int64) {
 		counter.Add(n)
-		_ = waitRateLimit(c.ctx, c.limiter, int(n))
+		if lim := c.currentLimiter(); lim != nil {
+			_ = waitRateLimit(c.ctx, lim, int(n))
+		}
 	}
 }
 
@@ -688,9 +741,13 @@ func (c *trackedConn) UnwrapWriter() (io.Writer, []N.CountFunc) {
 	return c.Conn, []N.CountFunc{c.makeCountFunc(&c.us.download)} // 向入站写入 = 用户下载
 }
 
-func (c *trackedConn) Upstream() any           { return c.Conn }
-func (c *trackedConn) ReaderReplaceable() bool { return true }
-func (c *trackedConn) WriterReplaceable() bool { return true }
+func (c *trackedConn) Upstream() any { return c.Conn }
+
+// ReaderReplaceable / WriterReplaceable 必须返回 false，防止 N.UnwrapReader /
+// N.UnwrapWriter 直接剥离包装导致流量统计与限速被绕过；零拷贝路径仍通过
+// ReadCounter / WriteCounter (UnwrapReader / UnwrapWriter) 正常工作。
+func (c *trackedConn) ReaderReplaceable() bool { return false }
+func (c *trackedConn) WriterReplaceable() bool { return false }
 
 // ─── trackedPacketConn (UDP / QUIC) ─────────────────────────────────────────
 
@@ -706,6 +763,15 @@ type trackedPacketConn struct {
 	closed   atomic.Bool
 }
 
+func (c *trackedPacketConn) currentLimiter() *rate.Limiter {
+	if c.us != nil {
+		if lim := c.us.limiter.Load(); lim != nil {
+			return lim
+		}
+	}
+	return c.limiter
+}
+
 func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, error) {
 	dest, err := c.PacketConn.ReadPacket(buffer)
 	if err == nil {
@@ -713,8 +779,8 @@ func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, err
 		if c.us != nil {
 			c.us.upload.Add(n) // 从入站读取 = 用户上传
 		}
-		if c.limiter != nil {
-			if waitErr := waitRateLimit(c.ctx, c.limiter, int(n)); waitErr != nil {
+		if lim := c.currentLimiter(); lim != nil {
+			if waitErr := waitRateLimit(c.ctx, lim, int(n)); waitErr != nil {
 				return dest, waitErr
 			}
 		}
@@ -726,8 +792,8 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 	n := int64(buffer.Len())
 
 	// Apply rate limiting before write
-	if c.limiter != nil {
-		if err := waitRateLimit(c.ctx, c.limiter, int(n)); err != nil {
+	if lim := c.currentLimiter(); lim != nil {
+		if err := waitRateLimit(c.ctx, lim, int(n)); err != nil {
 			return err
 		}
 	}
@@ -750,12 +816,11 @@ func (c *trackedPacketConn) Close() error {
 }
 
 func (c *trackedPacketConn) makeCountFunc(counter *atomic.Int64) N.CountFunc {
-	if c.limiter == nil {
-		return func(n int64) { counter.Add(n) }
-	}
 	return func(n int64) {
 		counter.Add(n)
-		_ = waitRateLimit(c.ctx, c.limiter, int(n))
+		if lim := c.currentLimiter(); lim != nil {
+			_ = waitRateLimit(c.ctx, lim, int(n))
+		}
 	}
 }
 
@@ -773,8 +838,8 @@ func (c *trackedPacketConn) UnwrapPacketWriter() (N.PacketWriter, []N.CountFunc)
 	return c.PacketConn, []N.CountFunc{c.makeCountFunc(&c.us.download)}
 }
 
-func (c *trackedPacketConn) Upstream() any           { return c.PacketConn }
-func (c *trackedPacketConn) ReaderReplaceable() bool { return true }
+func (c *trackedPacketConn) Upstream() any { return c.PacketConn }
 
-// WriterReplaceable 禁止提前剥离包装，以便快速写入路径保留计数及限速回调。
+// ReaderReplaceable / WriterReplaceable 禁止提前剥离包装，以便快速路径保留计数及限速回调。
+func (c *trackedPacketConn) ReaderReplaceable() bool { return false }
 func (c *trackedPacketConn) WriterReplaceable() bool { return false }

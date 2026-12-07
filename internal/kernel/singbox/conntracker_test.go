@@ -197,3 +197,82 @@ func TestConnTracker_ConcurrentAdmitAndTrackConnAtomic(t *testing.T) {
 		t.Fatalf("device limit bypassed %d times under concurrency", admitted.Load())
 	}
 }
+
+func TestConnTracker_DynamicSpeedLimitOnActiveConnection(t *testing.T) {
+	tracker := NewConnTracker(0)
+	uuid := "cccccccc-1111-2222-3333-444444444444"
+	tracker.SetUserMap(map[string]int{uuid: 88})
+
+	var currentLim atomic.Pointer[rate.Limiter]
+	tracker.SetSpeedLimitFunc(func(u string) *rate.Limiter {
+		if u == uuid {
+			return currentLim.Load()
+		}
+		return nil
+	})
+
+	// Open connection while user is unlimited (0 Mbps).
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	raw := &testConn{}
+	wrapped := tracker.RoutedConnection(ctx, raw, testInboundContext(uuid, "10.0.0.1"), nil, nil)
+	defer wrapped.Close()
+
+	// UnwrapCountWriter extracts zero-copy CountFunc once at connection setup.
+	_, writeCounts := N.UnwrapCountWriter(wrapped, nil)
+	if len(writeCounts) != 1 {
+		t.Fatalf("expected 1 write CountFunc, got %d", len(writeCounts))
+	}
+
+	// Initially unlimited: CountFunc counts bytes without blocking.
+	writeCounts[0](100)
+
+	// Dynamically enable speed limit (0 -> >0) on the already-open connection.
+	lim1 := rate.NewLimiter(1, 1)
+	currentLim.Store(lim1)
+	tracker.RefreshSpeedLimiters()
+
+	writeCounts[0](1)
+	if lim1.Tokens() >= 0.5 {
+		t.Fatal("expected dynamically enabled limiter to consume tokens on active connection")
+	}
+
+	// Lift limit (>0 -> 0) and re-enable (0 -> >0) with a brand-new limiter instance.
+	currentLim.Store(nil)
+	tracker.RefreshSpeedLimiters()
+	writeCounts[0](100) // must not block
+
+	lim2 := rate.NewLimiter(1, 1)
+	currentLim.Store(lim2)
+	tracker.RefreshSpeedLimiters()
+
+	writeCounts[0](1)
+	if lim2.Tokens() >= 0.5 {
+		t.Fatal("expected re-enabled limiter to consume tokens on active connection")
+	}
+}
+
+func TestConnTracker_UnwrapReaderWriterDoesNotStripTrackedConn(t *testing.T) {
+	stats := &userStats{}
+	tcp := &trackedConn{Conn: &testConn{}, us: stats}
+	if N.UnwrapReader(tcp) != tcp {
+		t.Fatal("N.UnwrapReader must not strip trackedConn")
+	}
+	if N.UnwrapWriter(tcp) != tcp {
+		t.Fatal("N.UnwrapWriter must not strip trackedConn")
+	}
+	if _, rCounts := N.UnwrapCountReader(tcp, nil); len(rCounts) != 1 {
+		t.Fatalf("N.UnwrapCountReader counts = %d, want 1", len(rCounts))
+	}
+	if _, wCounts := N.UnwrapCountWriter(tcp, nil); len(wCounts) != 1 {
+		t.Fatalf("N.UnwrapCountWriter counts = %d, want 1", len(wCounts))
+	}
+
+	pkt := &trackedPacketConn{PacketConn: &testPacketCloser{}, us: stats}
+	if N.UnwrapPacketReader(pkt) != pkt {
+		t.Fatal("N.UnwrapPacketReader must not strip trackedPacketConn")
+	}
+	if N.UnwrapPacketWriter(pkt) != pkt {
+		t.Fatal("N.UnwrapPacketWriter must not strip trackedPacketConn")
+	}
+}

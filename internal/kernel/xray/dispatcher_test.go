@@ -1,14 +1,19 @@
 package xray
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/cedar2025/xboard-node/internal/model"
 	xrayDispatcher "github.com/xtls/xray-core/app/dispatcher"
 	appstats "github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/buf"
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/protocol"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/transport"
 )
 
@@ -364,5 +369,190 @@ func TestLimitDispatcher_ConcurrentDeviceLimitStrictEnforcement(t *testing.T) {
 	wg.Wait()
 	if bypassed.Load() != 0 {
 		t.Fatalf("device limit bypassed %d times under concurrency", bypassed.Load())
+	}
+}
+
+func TestLimitDispatcher_UDPTrackedAndEnforced(t *testing.T) {
+	ld := newTestDispatcher()
+	email1 := userEmail(1)
+	email2 := userEmail(2)
+	ld.UpdateLimits(map[string]int{email1: 1, email2: 2}, map[string]int{email1: 1}, nil)
+
+	// Limited user over UDP (isTCP=false) must be tracked and enforced.
+	if ld.checkDeviceLimit(email1, "1.1.1.1", false) {
+		t.Fatal("first UDP IP should be allowed")
+	}
+	if !ld.checkDeviceLimit(email1, "2.2.2.2", false) {
+		t.Fatal("second UDP IP should be rejected when device_limit=1")
+	}
+
+	// Unlimited user over UDP must also appear in aliveIPs.
+	if ld.checkDeviceLimit(email2, "3.3.3.3", false) {
+		t.Fatal("unlimited UDP user should be allowed")
+	}
+
+	aliveIPs, _ := ld.GetConnectionState()
+	if !aliveIPs[1]["1.1.1.1"] {
+		t.Fatalf("expected UDP IP for limited user in aliveIPs, got %v", aliveIPs[1])
+	}
+	if !aliveIPs[2]["3.3.3.3"] {
+		t.Fatalf("expected UDP IP for unlimited user in aliveIPs, got %v", aliveIPs[2])
+	}
+
+	ld.delConn(email1, "1.1.1.1")
+	if ld.checkDeviceLimit(email1, "2.2.2.2", false) {
+		t.Fatal("after UDP delConn, new IP should be allowed")
+	}
+}
+
+func TestLimitDispatcher_GlobalDevicesMergeAndClear(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(5)
+	ld.UpdateLimits(map[string]int{email: 5}, map[string]int{email: 2}, nil)
+
+	// One local IP + one global IP from another node fills limit=2.
+	if ld.checkDeviceLimit(email, "5.5.5.5", true) {
+		t.Fatal("local IP 5.5.5.5 should be allowed")
+	}
+	ld.UpdateGlobalDevices(map[int][]string{5: {"6.6.6.6"}})
+
+	// A third higher IP must be rejected because 5.5.5.5 + 6.6.6.6 already use 2 slots.
+	if !ld.checkDeviceLimit(email, "9.9.9.9", true) {
+		t.Fatal("third IP should be rejected when local+global reaches device_limit=2")
+	}
+	// An IP already present globally must be allowed.
+	if ld.checkDeviceLimit(email, "6.6.6.6", true) {
+		t.Fatal("globally known IP should be allowed")
+	}
+	ld.delConn(email, "6.6.6.6")
+
+	// Clearing global state falls back to local-only (only 5.5.5.5 locally).
+	ld.ClearGlobalDevices()
+	if ld.checkDeviceLimit(email, "9.9.9.9", true) {
+		t.Fatal("after ClearGlobalDevices, local slot should be available")
+	}
+	ld.delConn(email, "9.9.9.9")
+
+	// Stale global state (>60s) must also be ignored.
+	ld.UpdateGlobalDevices(map[int][]string{5: {"1.1.1.1"}})
+	ld.globalMu.Lock()
+	ld.globalLastUpdate = time.Now().Add(-61 * time.Second)
+	ld.globalMu.Unlock()
+	if ld.checkDeviceLimit(email, "8.8.8.8", true) {
+		t.Fatal("stale global device snapshot should be ignored")
+	}
+}
+
+type stubInnerDispatcher struct {
+	linkToReturn *transport.Link
+}
+
+func (s *stubInnerDispatcher) Type() interface{} { return nil }
+func (s *stubInnerDispatcher) Start() error      { return nil }
+func (s *stubInnerDispatcher) Close() error      { return nil }
+func (s *stubInnerDispatcher) Dispatch(context.Context, xnet.Destination) (*transport.Link, error) {
+	return s.linkToReturn, nil
+}
+func (s *stubInnerDispatcher) DispatchLink(context.Context, xnet.Destination, *transport.Link) error {
+	return nil
+}
+
+func TestLimitDispatcher_DispatchLinkAndContextRelease(t *testing.T) {
+	link := &transport.Link{Reader: nopReader{}, Writer: buf.Discard}
+	ld := &LimitDispatcher{
+		innerDisp:  &stubInnerDispatcher{linkToReturn: link},
+		limitedIPs: make(map[string]map[string]int),
+	}
+	email := userEmail(8)
+	ld.UpdateLimits(map[string]int{email: 8}, map[string]int{email: 1}, nil)
+
+	ctx, cancel := context.WithCancel(session.ContextWithInbound(context.Background(), &session.Inbound{
+		User:   &protocol.MemoryUser{Email: email},
+		Source: xnet.Destination{Address: xnet.IPAddress([]byte{1, 1, 1, 1}), Network: xnet.Network_UDP},
+	}))
+	dest := xnet.UDPDestination(xnet.DomainAddress("example.com"), 443)
+
+	// Dispatch tracks UDP connection and releases automatically when ctx cancels.
+	if _, err := ld.Dispatch(ctx, dest); err != nil {
+		t.Fatalf("Dispatch() error = %v", err)
+	}
+	if !ld.checkDeviceLimit(email, "2.2.2.2", false) {
+		t.Fatal("second IP should be rejected while first UDP session is active")
+	}
+	cancel()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for ld.connCount.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if ld.connCount.Load() != 0 {
+		t.Fatalf("connCount = %d after ctx cancel, want 0", ld.connCount.Load())
+	}
+
+	// DispatchLink releases automatically on return even if writer wasn't explicitly closed.
+	ctx2 := session.ContextWithInbound(context.Background(), &session.Inbound{
+		User:   &protocol.MemoryUser{Email: email},
+		Source: xnet.Destination{Address: xnet.IPAddress([]byte{2, 2, 2, 2}), Network: xnet.Network_UDP},
+	})
+	if err := ld.DispatchLink(ctx2, dest, &transport.Link{Reader: nopReader{}, Writer: buf.Discard}); err != nil {
+		t.Fatalf("DispatchLink() error = %v", err)
+	}
+	if ld.connCount.Load() != 0 {
+		t.Fatalf("connCount = %d after DispatchLink return, want 0", ld.connCount.Load())
+	}
+	if ld.checkDeviceLimit(email, "3.3.3.3", false) {
+		t.Fatal("device slot should be available after DispatchLink completes")
+	}
+}
+
+func TestLimitDispatcher_EmptySourceIPNotTracked(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(12)
+	ld.UpdateLimits(map[string]int{email: 12}, map[string]int{email: 1}, nil)
+
+	if ld.checkDeviceLimit(email, "", false) {
+		t.Fatal("empty sourceIP must not be rejected")
+	}
+	alive, _ := ld.GetConnectionState()
+	if len(alive[12]) != 0 {
+		t.Fatalf("empty sourceIP must not appear in aliveIPs, got %v", alive[12])
+	}
+}
+
+func TestLimitDispatcher_SpeedLimitDisablesSpliceCopy(t *testing.T) {
+	ld := newTestDispatcher()
+	limited := userEmail(20)
+	unlimited := userEmail(21)
+	ld.UpdateLimits(
+		map[string]int{limited: 20, unlimited: 21},
+		nil,
+		map[string]int{limited: 10},
+	)
+
+	siLimited := &session.Inbound{
+		User:          &protocol.MemoryUser{Email: limited},
+		Source:        xnet.Destination{Address: xnet.IPAddress([]byte{1, 1, 1, 1}), Network: xnet.Network_TCP},
+		CanSpliceCopy: 2,
+	}
+	ctxLimited := session.ContextWithInbound(context.Background(), siLimited)
+	dest := xnet.TCPDestination(xnet.DomainAddress("example.com"), 443)
+	if _, _, _, err := ld.identifyAndCheck(ctxLimited, dest); err != nil {
+		t.Fatalf("identifyAndCheck(limited) error = %v", err)
+	}
+	if siLimited.CanSpliceCopy != 3 {
+		t.Fatalf("limited user CanSpliceCopy = %d, want 3 (splice disabled)", siLimited.CanSpliceCopy)
+	}
+
+	siUnlimited := &session.Inbound{
+		User:          &protocol.MemoryUser{Email: unlimited},
+		Source:        xnet.Destination{Address: xnet.IPAddress([]byte{2, 2, 2, 2}), Network: xnet.Network_TCP},
+		CanSpliceCopy: 2,
+	}
+	ctxUnlimited := session.ContextWithInbound(context.Background(), siUnlimited)
+	if _, _, _, err := ld.identifyAndCheck(ctxUnlimited, dest); err != nil {
+		t.Fatalf("identifyAndCheck(unlimited) error = %v", err)
+	}
+	if siUnlimited.CanSpliceCopy != 2 {
+		t.Fatalf("unlimited user CanSpliceCopy = %d, want 2 (splice preserved)", siUnlimited.CanSpliceCopy)
 	}
 }

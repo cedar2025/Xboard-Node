@@ -103,3 +103,31 @@ func TestOnWSEventUsesPerNodeSwitchedKernel(t *testing.T) {
 		t.Fatalf("expected xhttp config to be delivered using per-node xray kernel, got %+v", state)
 	}
 }
+
+func TestOnWSEventBroadcastsGlobalSyncDevices(t *testing.T) {
+	o := New(&config.Config{
+		Machine: &config.MachineConfig{MachineID: 1, Token: "tok"},
+		Kernel:  config.KernelConfig{Type: "xray"},
+	})
+	mb1 := controlplane.NewNodeMailbox()
+	mb2 := controlplane.NewNodeMailbox()
+	mb1.MarkReady()
+	mb2.MarkReady()
+	o.mailboxes[1] = mb1
+	o.mailboxes[2] = mb2
+
+	o.onWSEvent(panel.WSEvent{
+		Type:        panel.WSEventSyncDevices,
+		NodeID:      0,
+		DeviceUsers: map[int][]string{7: {"1.2.3.4"}},
+	})
+
+	s1 := mb1.DrainIfReady()
+	s2 := mb2.DrainIfReady()
+	if !s1.HasDevices || len(s1.DeviceUsers[7]) != 1 || s1.DeviceUsers[7][0] != "1.2.3.4" {
+		t.Fatalf("node 1 did not receive broadcast sync.devices: %+v", s1)
+	}
+	if !s2.HasDevices || len(s2.DeviceUsers[7]) != 1 || s2.DeviceUsers[7][0] != "1.2.3.4" {
+		t.Fatalf("node 2 did not receive broadcast sync.devices: %+v", s2)
+	}
+}

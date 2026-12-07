@@ -70,6 +70,8 @@ type Xray struct {
 	lastKernelHash  string
 	cumTraffic      map[int][2]int64
 	speedLimitFunc  func(string) *rate.Limiter
+	globalDevices   map[int][]string
+	globalDevicesAt time.Time
 
 	// running is set after a successful Start and cleared before shutdown.
 	// Atomic so IsRunning / GetConnections never block.
@@ -170,8 +172,16 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	x.inboundTag = nodeConfig.Protocol + "-in"
 	x.cumTraffic = make(map[int][2]int64)
 	x.lastKernelHash = kernel.ComputeHash(nodeConfig, users)
+	var freshGlobal map[int][]string
+	if x.globalDevices != nil && time.Since(x.globalDevicesAt) <= 60*time.Second {
+		freshGlobal = x.globalDevices
+	}
 	x.running.Store(true)
 	x.mu.Unlock()
+
+	if ld != nil && freshGlobal != nil {
+		ld.UpdateGlobalDevices(freshGlobal)
+	}
 
 	// ── Phase 5: Recycle old (background, non-blocking) ─────────────────
 	closeOld(old, oldLD)
@@ -299,11 +309,35 @@ func (x *Xray) SetSpeedLimitFunc(fn func(string) *rate.Limiter) {
 // gate-kept by LimitDispatcher.checkDeviceLimit at Dispatch time.
 func (x *Xray) SetDeviceLimitFunc(_ func(string) (int, bool)) {}
 
-// UpdateGlobalDevices is a no-op for xray — xray handles device limits differently.
-func (x *Xray) UpdateGlobalDevices(_ map[int][]string) {}
+// UpdateGlobalDevices updates the global device state from panel (for multi-node).
+func (x *Xray) UpdateGlobalDevices(users map[int][]string) {
+	copied := make(map[int][]string, len(users))
+	for uid, ips := range users {
+		dup := make([]string, len(ips))
+		copy(dup, ips)
+		copied[uid] = dup
+	}
+	x.mu.Lock()
+	x.globalDevices = copied
+	x.globalDevicesAt = time.Now()
+	ld := x.limitDispatcher
+	x.mu.Unlock()
+	if ld != nil {
+		ld.UpdateGlobalDevices(copied)
+	}
+}
 
-// ClearGlobalDevices is a no-op for xray.
-func (x *Xray) ClearGlobalDevices() {}
+// ClearGlobalDevices clears the global device state (on WS disconnect).
+func (x *Xray) ClearGlobalDevices() {
+	x.mu.Lock()
+	x.globalDevices = nil
+	x.globalDevicesAt = time.Time{}
+	ld := x.limitDispatcher
+	x.mu.Unlock()
+	if ld != nil {
+		ld.ClearGlobalDevices()
+	}
+}
 
 // ─── User management (non-disruptive where possible) ────────────────────────
 
@@ -888,6 +922,7 @@ func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
 
 	emailToUID := make(map[string]int, len(users)*2)
 	deviceLimits := make(map[string]int)
+	speedLimits := make(map[string]int)
 
 	for _, u := range users {
 		email := userEmail(u.ID)
@@ -897,9 +932,13 @@ func (x *Xray) updateDispatcherLimits(users []model.UserSpec) {
 			deviceLimits[email] = u.DeviceLimit
 			deviceLimits[u.UUID] = u.DeviceLimit
 		}
+		if u.SpeedLimit > 0 {
+			speedLimits[email] = u.SpeedLimit
+			speedLimits[u.UUID] = u.SpeedLimit
+		}
 	}
 
-	ld.UpdateLimits(emailToUID, deviceLimits, nil)
+	ld.UpdateLimits(emailToUID, deviceLimits, speedLimits)
 }
 
 // xrayCreationMu serialises xrayCore.New() + globalLimitDispatcher capture

@@ -351,6 +351,23 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 
 	nodeID := event.NodeID
 	if nodeID == 0 {
+		if event.Type == panel.WSEventSyncDevices {
+			translated, err := controlplane.TranslateWSEvent(event, o.cfg.Kernel)
+			if err != nil {
+				nlog.Core().Warn("machine ws sync.devices translation failed", "error", err)
+				return
+			}
+			o.eventsMu.RLock()
+			mailboxes := make([]*controlplane.NodeMailbox, 0, len(o.mailboxes))
+			for _, mb := range o.mailboxes {
+				mailboxes = append(mailboxes, mb)
+			}
+			o.eventsMu.RUnlock()
+			for _, mb := range mailboxes {
+				mb.Apply(translated)
+			}
+			return
+		}
 		nlog.Core().Debug("machine ws event missing node_id, dropping", "type", event.Type)
 		return
 	}

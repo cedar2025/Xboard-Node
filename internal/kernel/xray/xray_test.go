@@ -351,3 +351,25 @@ func TestXrayRemoveUsersStopsKernelWhenLastUserRemoved(t *testing.T) {
 		t.Fatal("expected xray to stop when last user is removed")
 	}
 }
+
+func TestXrayUpdateAndClearGlobalDevices(t *testing.T) {
+	x := New(config.KernelConfig{Type: "xray"})
+	ld := newTestDispatcher()
+	x.limitDispatcher = ld
+
+	email := userEmail(3)
+	ld.UpdateLimits(map[string]int{email: 3}, map[string]int{email: 1}, nil)
+
+	input := map[int][]string{3: {"1.1.1.1"}}
+	x.UpdateGlobalDevices(input)
+	input[3][0] = "mutated"
+
+	if !ld.checkDeviceLimit(email, "2.2.2.2", true) {
+		t.Fatal("expected global device 1.1.1.1 to block 2.2.2.2 when limit=1")
+	}
+
+	x.ClearGlobalDevices()
+	if ld.checkDeviceLimit(email, "2.2.2.2", true) {
+		t.Fatal("expected ClearGlobalDevices to lift global block")
+	}
+}

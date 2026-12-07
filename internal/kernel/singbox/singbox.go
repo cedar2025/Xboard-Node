@@ -504,21 +504,30 @@ func (s *SingBox) AddUsers(users []model.UserSpec) (int, error) {
 		return 0, fmt.Errorf("not running")
 	}
 
-	existing := make(map[int]struct{}, len(s.users))
-	for _, u := range s.users {
-		existing[u.ID] = struct{}{}
+	existing := make(map[int]int, len(s.users))
+	merged := make([]model.UserSpec, len(s.users))
+	copy(merged, s.users)
+	for i, u := range merged {
+		existing[u.ID] = i
 	}
 	var toAdd []model.UserSpec
 	for _, u := range users {
-		if _, dup := existing[u.ID]; !dup {
+		if idx, dup := existing[u.ID]; dup {
+			merged[idx] = u // refresh properties (e.g. speed/device limits)
+		} else {
 			toAdd = append(toAdd, u)
+			existing[u.ID] = len(merged)
+			merged = append(merged, u)
 		}
 	}
 	if len(toAdd) == 0 {
+		s.users = merged
+		if s.connTracker != nil {
+			s.connTracker.RefreshSpeedLimiters()
+		}
 		return 0, nil
 	}
 
-	merged := append(append([]model.UserSpec{}, s.users...), toAdd...)
 	if err := s.reloadInboundsLocked(merged); err != nil {
 		return 0, err
 	}

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"time"
 	_ "unsafe"
 
 	xrayDispatcher "github.com/xtls/xray-core/app/dispatcher"
@@ -74,11 +75,17 @@ type LimitDispatcher struct {
 	mu           sync.RWMutex
 	limitedIPs   map[string]map[string]int // email → sourceIP → refcount
 	deviceLimits map[string]int            // email → max devices
+	speedLimits  map[string]int            // email → speed limit Mbps (used to disable kernel splice bypass)
 	emailToUID   map[string]int            // email → panel user ID
 
 	// unlimitedIPs: users without device limit — sync.Map for lock-free access.
 	// Each entry is *ipCounter{ips sync.Map}.
 	unlimitedIPs sync.Map // email → *ipCounter
+
+	// globalDevices: cross-node device IP snapshot from panel (sync.devices).
+	globalMu         sync.RWMutex
+	globalDevices    map[int]map[string]struct{}
+	globalLastUpdate time.Time
 
 	connCount atomic.Int64 // total active connections tracked by dispatcher
 }
@@ -140,14 +147,20 @@ func (d *LimitDispatcher) Dispatch(ctx context.Context, dest net.Destination) (*
 
 	link, err := d.innerDisp.Dispatch(ctx, dest)
 	if err != nil {
-		if email != "" && isTCP {
+		if email != "" && sourceIP != "" {
 			d.delConn(email, sourceIP)
 		}
 		return nil, err
 	}
 
 	if email != "" {
-		d.trackLink(link, email, sourceIP, isTCP)
+		release := d.trackLink(link, email, sourceIP, isTCP)
+		if ctx != nil && ctx.Done() != nil {
+			stopAfter := context.AfterFunc(ctx, release)
+			if cw := findCloseTrackingWriter(link.Writer); cw != nil {
+				cw.setStopAfter(stopAfter)
+			}
+		}
 	}
 	return link, nil
 }
@@ -158,17 +171,11 @@ func (d *LimitDispatcher) DispatchLink(ctx context.Context, dest net.Destination
 		return err
 	}
 
-	var release func()
 	if email != "" {
-		release = d.trackLink(link, email, sourceIP, isTCP)
+		release := d.trackLink(link, email, sourceIP, isTCP)
+		defer release()
 	}
-	if err := d.innerDisp.DispatchLink(ctx, dest, link); err != nil {
-		if release != nil {
-			release()
-		}
-		return err
-	}
-	return nil
+	return d.innerDisp.DispatchLink(ctx, dest, link)
 }
 
 // identifyAndCheck extracts user identity from the session context, enforces
@@ -193,27 +200,32 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 		nlog.Core().Debug("xray: device limit exceeded", "email", email, "ip", sourceIP)
 		return "", "", false, errors.New("device limit exceeded for " + email)
 	}
+
+	// Disable Linux kernel splice(2) for speed-limited users. Otherwise VLESS
+	// Vision, SOCKS5, and HTTP can enter CopyRawConnIfExist's tc.ReadFrom path,
+	// bypassing RateLimitWriter (0% bandwidth limit) and SizeStatWriter stats.
+	if d.hasSpeedLimit(email) {
+		si.CanSpliceCopy = 3
+	}
 	return email, sourceIP, isTCP, nil
 }
 
 // trackLink 跟踪连接生命周期，并保持 Reader 不变以兼容 mux/XUDP。
 // Vision 的直拷路径需要识别最外层 SizeStatWriter，因此将关闭跟踪器放在其内部。
-// 返回幂等的释放函数，供 DispatchLink 失败路径立即归还计数。
-func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, isTCP bool) func() {
+// 返回幂等的释放函数，供 DispatchLink 退出或 ctx 取消时归还计数。
+func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, _ bool) func() {
 	d.connCount.Add(1)
 
+	tracker := &closeTrackingWriter{}
 	onClose := func() {
-		if isTCP {
+		if sourceIP != "" {
 			d.delConn(email, sourceIP)
 		}
 		d.connCount.Add(-1)
 	}
-
-	tracker := &closeTrackingWriter{onClose: onClose}
+	tracker.onClose = onClose
 	release := func() {
-		if tracker.closed.CompareAndSwap(false, true) {
-			tracker.onClose()
-		}
+		tracker.release()
 	}
 	if sw, ok := link.Writer.(*xrayDispatcher.SizeStatWriter); ok {
 		tracker.Writer = sw.Writer
@@ -245,12 +257,45 @@ func (d *LimitDispatcher) Close() error {
 
 // ─── Limit management (called by Xray kernel) ──────────────────────────────
 
-func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, _ map[string]int) {
+func (d *LimitDispatcher) UpdateLimits(emailToUID map[string]int, deviceLimits, speedLimits map[string]int) {
 	d.mu.Lock()
 	d.emailToUID = emailToUID
 	d.deviceLimits = deviceLimits
+	d.speedLimits = speedLimits
 	d.mu.Unlock()
+}
 
+func (d *LimitDispatcher) hasSpeedLimit(email string) bool {
+	d.mu.RLock()
+	limit := d.speedLimits[email]
+	d.mu.RUnlock()
+	return limit > 0
+}
+
+// UpdateGlobalDevices syncs cross-node active device IPs from the panel.
+func (d *LimitDispatcher) UpdateGlobalDevices(users map[int][]string) {
+	copied := make(map[int]map[string]struct{}, len(users))
+	for uid, ips := range users {
+		set := make(map[string]struct{}, len(ips))
+		for _, ip := range ips {
+			if ip != "" {
+				set[ip] = struct{}{}
+			}
+		}
+		copied[uid] = set
+	}
+	d.globalMu.Lock()
+	d.globalDevices = copied
+	d.globalLastUpdate = time.Now()
+	d.globalMu.Unlock()
+}
+
+// ClearGlobalDevices clears cached cross-node device IPs (e.g. on WS disconnect).
+func (d *LimitDispatcher) ClearGlobalDevices() {
+	d.globalMu.Lock()
+	d.globalDevices = nil
+	d.globalLastUpdate = time.Time{}
+	d.globalMu.Unlock()
 }
 
 func (d *LimitDispatcher) ResetConns() {
@@ -320,55 +365,38 @@ func (d *LimitDispatcher) GetConnectionState() (aliveIPs map[int]map[string]bool
 
 // ─── Internal helpers ───────────────────────────────────────────────────────
 
-// checkDeviceLimit enforces per-user device limits.
+// checkDeviceLimit enforces per-user device limits for both TCP and UDP traffic.
 // Fast path: unlimited users use per-user ipCounter via sync.Map.
-// Slow path: limited users use RWMutex with deterministic IP ordering.
-func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) bool {
+// Slow path: limited users use RWMutex with local + global IP merging and deterministic ordering.
+func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, _ bool) bool {
+	if sourceIP == "" {
+		return false
+	}
+
 	d.mu.RLock()
 	limit, hasLimit := d.deviceLimits[email]
 	d.mu.RUnlock()
 
 	// Fast path: no device limit — use per-user ipCounter.
 	if !hasLimit || limit <= 0 {
-		if isTCP {
-			v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
-			v.(*ipCounter).add(sourceIP)
-		}
+		v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
+		v.(*ipCounter).add(sourceIP)
 		return false
 	}
 
-	// Slow path: user has device limit — need deterministic ordering.
-	// For UDP (!isTCP) we only read limitedIPs so RLock suffices.
-	if !isTCP {
-		d.mu.RLock()
-		ips := d.limitedIPs[email]
-		if ips != nil && (ips[sourceIP] > 0 || len(ips) < limit) {
-			d.mu.RUnlock()
-			return false
-		}
-		if ips == nil {
-			d.mu.RUnlock()
-			return false
-		}
-		ipList := make([]string, 0, len(ips)+1)
-		for ip := range ips {
-			ipList = append(ipList, ip)
-		}
-		d.mu.RUnlock()
-		ipList = append(ipList, sourceIP)
-		sort.Strings(ipList)
-		for i := 0; i < limit && i < len(ipList); i++ {
-			if ipList[i] == sourceIP {
-				return false
-			}
-		}
-		return true
-	}
-
-	// For TCP, check and increment atomically under a single write lock so
-	// concurrent connections from distinct IPs cannot bypass the device limit.
+	// Slow path: user has device limit — check and increment atomically under
+	// a single write lock so concurrent connections from distinct IPs cannot
+	// bypass the device limit.
 	d.mu.Lock()
 	defer d.mu.Unlock()
+
+	limit, hasLimit = d.deviceLimits[email]
+	if !hasLimit || limit <= 0 {
+		v, _ := d.unlimitedIPs.LoadOrStore(email, &ipCounter{})
+		v.(*ipCounter).add(sourceIP)
+		return false
+	}
+	uid := d.emailToUID[email]
 
 	ips := d.limitedIPs[email]
 	if ips == nil {
@@ -379,6 +407,45 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 	if ips[sourceIP] > 0 {
 		ips[sourceIP]++
 		return false
+	}
+
+	var globalIPs map[string]struct{}
+	d.globalMu.RLock()
+	globalFresh := !d.globalLastUpdate.IsZero() && time.Since(d.globalLastUpdate) <= 60*time.Second
+	if globalFresh && uid != 0 && d.globalDevices != nil {
+		globalIPs = d.globalDevices[uid]
+	}
+	d.globalMu.RUnlock()
+
+	if globalIPs != nil {
+		if _, knownGlobally := globalIPs[sourceIP]; knownGlobally {
+			ips[sourceIP]++
+			return false
+		}
+		allIPs := make(map[string]struct{}, len(ips)+len(globalIPs))
+		for ip := range ips {
+			allIPs[ip] = struct{}{}
+		}
+		for ip := range globalIPs {
+			allIPs[ip] = struct{}{}
+		}
+		if len(allIPs) < limit {
+			ips[sourceIP]++
+			return false
+		}
+		ipList := make([]string, 0, len(allIPs)+1)
+		for ip := range allIPs {
+			ipList = append(ipList, ip)
+		}
+		ipList = append(ipList, sourceIP)
+		sort.Strings(ipList)
+		for i := 0; i < limit && i < len(ipList); i++ {
+			if ipList[i] == sourceIP {
+				ips[sourceIP]++
+				return false
+			}
+		}
+		return true
 	}
 
 	if len(ips) < limit {
@@ -405,6 +472,9 @@ func (d *LimitDispatcher) checkDeviceLimit(email, sourceIP string, isTCP bool) b
 
 // delConn decrements the IP refcount when a connection closes.
 func (d *LimitDispatcher) delConn(email, sourceIP string) {
+	if sourceIP == "" {
+		return
+	}
 	// Decrement from unlimitedIPs only if sourceIP is actually tracked there.
 	// If the user transitioned from unlimited to limited, new connections are
 	// tracked in limitedIPs and must fall through to limitedIPs cleanup.
@@ -430,20 +500,56 @@ func (d *LimitDispatcher) delConn(email, sourceIP string) {
 
 type closeTrackingWriter struct {
 	buf.Writer
-	onClose func()
-	closed  atomic.Bool
+	onClose   func()
+	closed    atomic.Bool
+	stopMu    sync.Mutex
+	stopAfter func() bool
+}
+
+func (w *closeTrackingWriter) setStopAfter(fn func() bool) {
+	w.stopMu.Lock()
+	if w.closed.Load() {
+		w.stopMu.Unlock()
+		fn()
+		return
+	}
+	w.stopAfter = fn
+	w.stopMu.Unlock()
+}
+
+func (w *closeTrackingWriter) release() {
+	if w.closed.CompareAndSwap(false, true) {
+		w.stopMu.Lock()
+		stop := w.stopAfter
+		w.stopAfter = nil
+		w.stopMu.Unlock()
+		if stop != nil {
+			stop()
+		}
+		if w.onClose != nil {
+			w.onClose()
+		}
+	}
+}
+
+func findCloseTrackingWriter(w buf.Writer) *closeTrackingWriter {
+	if cw, ok := w.(*closeTrackingWriter); ok {
+		return cw
+	}
+	if sw, ok := w.(*xrayDispatcher.SizeStatWriter); ok {
+		if cw, ok := sw.Writer.(*closeTrackingWriter); ok {
+			return cw
+		}
+	}
+	return nil
 }
 
 func (w *closeTrackingWriter) Close() error {
-	if w.closed.CompareAndSwap(false, true) {
-		w.onClose()
-	}
+	w.release()
 	return common.Close(w.Writer)
 }
 
 func (w *closeTrackingWriter) Interrupt() {
-	if w.closed.CompareAndSwap(false, true) {
-		w.onClose()
-	}
+	w.release()
 	common.Interrupt(w.Writer)
 }
