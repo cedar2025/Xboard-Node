@@ -51,14 +51,7 @@
 3. Built-in blocklist rules
 4. Panel routes
 
-## Kernel Compatibility
-
-| Feature | Xray | Sing-box |
-|---------|------|----------|
-| All match conditions | ✅ | ✅ |
-| direct / block / route | ✅ | ✅ |
-
 ## Best Practices
 
-- **Prefer** `custom_route_rules`: cross-kernel compatible, panel-managed
-- **Use** `custom_routes` only: when native features are needed (e.g., load balancing)
+- **Prefer** `custom_route_rules`: panel-managed and validated
+- **Use** `custom_routes` only: when native sing-box features are needed

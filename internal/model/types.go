@@ -10,7 +10,6 @@ type NodeSpec struct {
 	NetworkSettings map[string]any
 	Routes          []RouteRule
 
-	KernelType       string
 	KernelLogLevel   string
 	CustomOutbounds  []OutboundConfig
 	CustomRoutes     []map[string]any
@@ -82,23 +81,6 @@ type UserSpec struct {
 	UUID        string
 	SpeedLimit  int
 	DeviceLimit int
-}
-
-func (n *NodeSpec) GetProxyProtocol() bool {
-	if n == nil {
-		return false
-	}
-	if n.AcceptProxyProtocol {
-		return true
-	}
-	if n.NetworkSettings != nil {
-		if v, ok := n.NetworkSettings["acceptProxyProtocol"]; ok {
-			if b, ok := v.(bool); ok {
-				return b
-			}
-		}
-	}
-	return false
 }
 
 func cloneAnyMap(src map[string]any) map[string]any {

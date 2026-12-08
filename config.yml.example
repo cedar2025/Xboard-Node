@@ -9,7 +9,7 @@
 
 # ── Multiple instances ──
 # kernel:
-#   type: "singbox"
+#   log_level: "warn"
 # log:
 #   level: "info"
 # instances:

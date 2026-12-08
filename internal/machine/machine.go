@@ -4,14 +4,12 @@ package machine
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
-	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/monitor"
 	"github.com/cedar2025/xboard-node/internal/nlog"
 	"github.com/cedar2025/xboard-node/internal/panel"
@@ -26,7 +24,7 @@ type nodeHandle struct {
 }
 
 // Orchestrator manages all nodes bound to a panel machine. It:
-//   - discovers nodes via GET /machine/nodes
+//   - discovers nodes via POST /machine/nodes
 //   - starts / stops Service instances as nodes are added / removed
 //   - maintains a shared WS connection that demuxes events by node_id
 //   - reports machine-level load via POST /machine/status
@@ -40,14 +38,14 @@ type Orchestrator struct {
 
 	// Per-node mailbox keyed by node_id. Shared WS events are aggregated here
 	// and each node service drains the latest state when ready.
-	eventsMu    sync.RWMutex
-	mailboxes   map[int]*controlplane.NodeMailbox
-	statuses    map[int]chan<- controlplane.StatusChange
-	nodeKernels map[int]config.KernelConfig
+	eventsMu  sync.RWMutex
+	mailboxes map[int]*controlplane.NodeMailbox
+	statuses  map[int]chan<- controlplane.StatusChange
 
 	// Shared WS client (nil when WS is disabled).
 	ws       *panel.WSClient
 	wsCancel context.CancelFunc
+	wsDone   chan struct{}
 
 	discoveryCh chan struct{}
 
@@ -73,7 +71,6 @@ func New(cfg *config.Config) *Orchestrator {
 		nodes:       make(map[int]*nodeHandle),
 		mailboxes:   make(map[int]*controlplane.NodeMailbox),
 		statuses:    make(map[int]chan<- controlplane.StatusChange),
-		nodeKernels: make(map[int]config.KernelConfig),
 		discoveryCh: make(chan struct{}, 1),
 	}
 }
@@ -152,29 +149,6 @@ func (o *Orchestrator) startNode(ctx context.Context, mn panel.MachineNode) {
 
 	perNodeClient := o.client.ForNode(mn.ID)
 
-	// Pre-fetch node config to detect transport-based kernel requirements.
-	// If the transport (e.g. xhttp) is incompatible with the configured kernel
-	// (e.g. singbox), auto-switch to the required kernel for this node.
-	if cfgSnapshot, err := perNodeClient.GetConfigContext(nodeCtx); err == nil && cfgSnapshot != nil {
-		if resolved := model.ResolveKernelForTransport(cfgSnapshot.Network, nodeCfg.Kernel.Type); resolved != nodeCfg.Kernel.Type {
-			nlog.Core().Info(fmt.Sprintf("machine: auto-switching kernel for node %d (%s→%s, transport=%s)",
-				mn.ID, nodeCfg.Kernel.Type, resolved, cfgSnapshot.Network))
-			nodeCfg.Kernel.Type = resolved
-		}
-	}
-	// Reset cached ETag so the subsequent GetConfig in Initial() gets a full response.
-	perNodeClient.ResetConfigETag()
-	if nodeCtx.Err() != nil {
-		o.finishNode(mn.ID, h)
-		return
-	}
-
-	// Store the resolved per-node kernel config so onWSEvent validates WS
-	// config pushes against the node's actual kernel (e.g. auto-switched xray).
-	o.eventsMu.Lock()
-	o.nodeKernels[mn.ID] = nodeCfg.Kernel
-	o.eventsMu.Unlock()
-
 	push := &machineNodePush{
 		nodeID: mn.ID,
 		orch:   o,
@@ -228,6 +202,11 @@ func (o *Orchestrator) stopAll() {
 	for id, h := range o.nodes {
 		handles[id] = h
 	}
+	wsCancel := o.wsCancel
+	wsDone := o.wsDone
+	o.ws = nil
+	o.wsCancel = nil
+	o.wsDone = nil
 	o.mu.Unlock()
 
 	for id, h := range handles {
@@ -238,8 +217,11 @@ func (o *Orchestrator) stopAll() {
 		<-h.done
 	}
 
-	if o.wsCancel != nil {
-		o.wsCancel()
+	if wsCancel != nil {
+		wsCancel()
+	}
+	if wsDone != nil {
+		<-wsDone
 	}
 }
 
@@ -342,11 +324,16 @@ func (o *Orchestrator) tryStartWS(ctx context.Context) {
 		return
 	}
 	wsCtx, wsCancel := context.WithCancel(ctx)
+	wsDone := make(chan struct{})
 	o.ws = wsClient
 	o.wsCancel = wsCancel
+	o.wsDone = wsDone
 	o.mu.Unlock()
 
-	go wsClient.Run(wsCtx)
+	go func() {
+		defer close(wsDone)
+		wsClient.Run(wsCtx)
+	}()
 	nlog.Core().Info("machine: ws mux started")
 }
 
@@ -388,17 +375,13 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 
 	o.eventsMu.RLock()
 	mailbox, ok := o.mailboxes[nodeID]
-	kcfg, hasKernel := o.nodeKernels[nodeID]
 	o.eventsMu.RUnlock()
 	if !ok {
 		nlog.Core().Debug("machine ws event for unknown node", "node_id", nodeID, "type", event.Type)
 		return
 	}
-	if !hasKernel {
-		kcfg = o.cfg.Kernel
-	}
 
-	translated, err := controlplane.TranslateWSEvent(event, kcfg)
+	translated, err := controlplane.TranslateWSEvent(event, o.cfg.Kernel)
 	if err != nil {
 		nlog.Core().Warn("machine ws event translation failed",
 			"type", event.Type, "node_id", nodeID, "error", err)
@@ -433,7 +416,6 @@ func (o *Orchestrator) finishNode(nodeID int, h *nodeHandle) {
 		o.eventsMu.Lock()
 		delete(o.mailboxes, nodeID)
 		delete(o.statuses, nodeID)
-		delete(o.nodeKernels, nodeID)
 		o.eventsMu.Unlock()
 		delete(o.nodes, nodeID)
 	}
@@ -488,15 +470,5 @@ func (p *machineNodePush) SendDeviceReport(devices map[int][]string) {
 	if ws == nil {
 		return
 	}
-	payload := map[string]interface{}{
-		"node_id": p.nodeID,
-	}
-	// Flatten into the standard format with node_id wrapper.
-	strDevices := make(map[string][]string, len(devices))
-	for uid, ips := range devices {
-		strDevices[fmt.Sprintf("%d", uid)] = ips
-	}
-	payload["devices"] = strDevices
-	data, _ := json.Marshal(payload)
-	ws.SendRaw(panel.WSEventReportDevices, data)
+	ws.SendDeviceReportForNode(p.nodeID, devices)
 }

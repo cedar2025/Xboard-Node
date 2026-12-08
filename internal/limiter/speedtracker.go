@@ -43,7 +43,9 @@ func NewSpeedTracker(l *Limiter) *SpeedTracker {
 
 // SetLogCallback sets the logging callback.
 func (t *SpeedTracker) SetLogCallback(f SpeedTrackerLogCallback) {
+	t.mu.Lock()
 	t.logFunc = f
+	t.mu.Unlock()
 }
 
 // UpdateBuckets updates the UUID→userID mapping and syncs existing limiters.
@@ -55,9 +57,11 @@ func (t *SpeedTracker) UpdateBuckets() {
 	}
 	t.limiter.mu.RUnlock()
 
+	var logFn SpeedTrackerLogCallback
 	func() {
 		t.mu.Lock()
 		defer t.mu.Unlock()
+		logFn = t.logFunc
 
 		newUUIDMap := make(map[string]int, len(currentUsers))
 		newSpeedLimits := make(map[int]int, len(currentUsers))
@@ -101,8 +105,8 @@ func (t *SpeedTracker) UpdateBuckets() {
 		t.hasLimits.Store(anyLimit)
 	}()
 
-	if t.logFunc != nil {
-		t.logFunc("buckets updated")
+	if logFn != nil {
+		logFn("buckets updated")
 	}
 }
 
@@ -110,6 +114,9 @@ func (t *SpeedTracker) UpdateBuckets() {
 // no limit applies. Creates limiter on-demand if not exists.
 // Thread-safe.
 func (t *SpeedTracker) GetLimiter(user string) *rate.Limiter {
+	if !t.hasLimits.Load() {
+		return nil
+	}
 	t.mu.RLock()
 	uid, exists := t.uuidMap[user]
 	if !exists {
@@ -120,23 +127,14 @@ func (t *SpeedTracker) GetLimiter(user string) *rate.Limiter {
 		t.mu.RUnlock()
 		return lim
 	}
-	if t.speedLimits[uid] <= 0 {
-		t.mu.RUnlock()
-		return nil
-	}
+	speedLimit := t.speedLimits[uid]
 	t.mu.RUnlock()
-
-	// Get user info from limiter
-	t.limiter.mu.RLock()
-	u, userExists := t.limiter.users[uid]
-	t.limiter.mu.RUnlock()
-
-	if !userExists || u.SpeedLimit <= 0 {
+	if speedLimit <= 0 {
 		return nil
 	}
 
 	// Create limiter on-demand
-	limit, burst := speedLimitToBytesAndBurst(u.SpeedLimit)
+	limit, burst := speedLimitToBytesAndBurst(speedLimit)
 	lim := rate.NewLimiter(limit, burst)
 
 	t.mu.Lock()
@@ -155,7 +153,7 @@ func (t *SpeedTracker) GetLimiter(user string) *rate.Limiter {
 		t.mu.Unlock()
 		return nil
 	}
-	if currentLimit != u.SpeedLimit {
+	if currentLimit != speedLimit {
 		limit, burst := speedLimitToBytesAndBurst(currentLimit)
 		lim = rate.NewLimiter(limit, burst)
 	}
@@ -190,9 +188,6 @@ func speedLimitToBytesAndBurst(speedLimitMbps int) (rate.Limit, int) {
 	burst := bytesPerSec
 	if burst < 64*1024 {
 		burst = 64 * 1024
-	}
-	if cap4s := bytesPerSec * 4; cap4s > 64*1024 && burst > cap4s {
-		burst = cap4s
 	}
 	maxInt := int64(math.MaxInt)
 	if burst > maxInt {

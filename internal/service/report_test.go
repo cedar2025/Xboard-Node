@@ -24,7 +24,6 @@ type reportSink struct {
 }
 
 func (s *reportSink) SupportsReporting() bool                                 { return true }
-func (s *reportSink) SupportsDeviceReports() bool                             { return false }
 func (s *reportSink) ReportDevices(controlplane.PushClient, map[int][]string) {}
 func (s *reportSink) Report(p controlplane.ReportPayload) error {
 	s.calls <- p

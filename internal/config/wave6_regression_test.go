@@ -63,7 +63,6 @@ func TestExpandNodesDeepCopiesDNSEnv(t *testing.T) {
 
 func TestValidateStandaloneRejectsMachineMode(t *testing.T) {
 	cfg := &Config{
-		Kernel: KernelConfig{Type: "singbox"},
 		Machine: &MachineConfig{
 			MachineID: 42,
 			Token:     "machine-token",
@@ -95,8 +94,6 @@ standalone:
   users:
     - id: 1
       uuid: "11111111-1111-1111-1111-111111111111"
-kernel:
-  type: singbox
 `
 	if err := os.WriteFile(path, []byte(yamlContent), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)

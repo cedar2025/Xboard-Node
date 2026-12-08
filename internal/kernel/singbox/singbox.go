@@ -67,11 +67,8 @@ type SingBox struct {
 
 	// deviceLimitFunc resolves a user UUID to (limit, hasLimit) for gate-keeping.
 	// Set once by SetDeviceLimitFunc and forwarded to every new ConnTracker.
-	deviceLimitFunc func(string) (int, bool)
-
-	// trackerRegistered prevents duplicate AppendTracker calls on the same
-	// Router instance during Reload. Reset to false on full restart.
-	trackerRegistered bool
+	deviceLimitFunc       func(string) (int, bool)
+	deviceLimitRejectFunc func()
 
 	// Cached global device state so Start() restarts retain multi-node limits.
 	globalDevices   map[int][]string
@@ -83,19 +80,6 @@ func New(cfg config.KernelConfig) *SingBox {
 }
 
 var _ kernel.Kernel = (*SingBox)(nil)
-
-func (s *SingBox) Name() string { return "sing-box" }
-
-func (s *SingBox) Capabilities() kernel.Capabilities {
-	return kernel.Capabilities{
-		PerUserSpeedLimit:    true,
-		DeviceLimit:          true,
-		BuiltInTrafficStats:  false,
-		AliveIPTracking:      true,
-		ForceCloseConnection: false,
-		ForceCloseUser:       true,
-	}
-}
 
 func (s *SingBox) Protocols() []string {
 	return []string{
@@ -156,8 +140,14 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 		s.ctx = nil
 		s.cancel = nil
 		s.connTracker = nil
-		s.trackerRegistered = false
-		go recycleOldBox(oldBox, oldCancel, oldCtx, oldTracker)
+		cacheEnabled := opts.Experimental != nil && opts.Experimental.CacheFile != nil && opts.Experimental.CacheFile.Enabled
+		if cacheEnabled {
+			// CacheFile uses bbolt with an exclusive file lock; drain & close oldBox
+			// synchronously when cache_file is enabled so bbolt.Open does not stall.
+			recycleOldBox(oldBox, oldCancel, oldCtx, oldTracker)
+		} else {
+			go recycleOldBox(oldBox, oldCancel, oldCtx, oldTracker)
+		}
 	}
 
 	instance, err := box.New(box.Options{
@@ -178,6 +168,9 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	}
 	if s.deviceLimitFunc != nil {
 		newTracker.SetDeviceLimitFunc(s.deviceLimitFunc)
+	}
+	if s.deviceLimitRejectFunc != nil {
+		newTracker.SetDeviceLimitRejectFunc(s.deviceLimitRejectFunc)
 	}
 	if s.globalDevices != nil && time.Since(s.globalDevicesAt) <= 60*time.Second {
 		newTracker.UpdateGlobalDevices(s.globalDevices)
@@ -200,22 +193,16 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 	s.nodeConfig = nodeConfig
 	s.tls = tls
 	s.connTracker = newTracker
-	s.trackerRegistered = true
 
 	nlog.Core().Debug("sing-box started", "users", len(users))
 	return nil
 }
 
-// recycleOldBox gracefully shuts down a previous sing-box instance in the
-// background. It closes listen sockets first, waits for connections to drain,
-// then hard-closes. This avoids blocking the new instance's startup.
-func recycleOldBox(oldBox *box.Box, oldCancel context.CancelFunc, oldCtx context.Context, oldTracker *ConnTracker) {
-	// Step 1: close listen sockets so no new connections arrive on old ports.
-	if im := service.FromContext[adapter.InboundManager](oldCtx); im != nil {
-		_ = im.Close()
-	}
-
-	// Step 2: drain in-flight connections (best-effort).
+// recycleOldBox gracefully shuts down a previous sing-box instance.
+// Caller already closed listen sockets via InboundManager.Close(); wait briefly
+// for active connections to drain, then hard-close.
+func recycleOldBox(oldBox *box.Box, oldCancel context.CancelFunc, _ context.Context, oldTracker *ConnTracker) {
+	// Wait for in-flight connections to drain (best-effort).
 	if oldTracker != nil {
 		deadline := time.Now().Add(drainTimeout)
 		for time.Now().Before(deadline) {
@@ -278,10 +265,12 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		}
 	}
 
-	if err := router.UpdateRules(opts.Route.Rules, opts.Route.RuleSet); err != nil {
-		return fmt.Errorf("reload routing rules: %w", err)
+	if opts.Route != nil {
+		if err := router.UpdateRules(opts.Route.Rules, opts.Route.RuleSet); err != nil {
+			return fmt.Errorf("reload routing rules: %w", err)
+		}
+		nlog.Core().Debug("sing-box routing reloaded")
 	}
-	nlog.Core().Debug("sing-box routing reloaded")
 
 	nopFactory := singLog.NewNOPFactory()
 
@@ -295,55 +284,11 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 		tag := inb.Tag
 		if !configChanged {
 			if existing, ok := im.Get(tag); ok && existing.Type() == inb.Type {
-				// 只有实际调用了匹配的更新接口才可视为成功。
-				err := fmt.Errorf("inbound update interface or options mismatch: %T / %T", existing, inb.Options)
-				switch v := existing.(type) {
-				case adapter.UpdatableInbound[option.VMessUser]:
-					if opts, ok := inb.Options.(*option.VMessInboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableInbound[option.VLESSUser]:
-					if opts, ok := inb.Options.(*option.VLESSInboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableInbound[option.TrojanUser]:
-					if opts, ok := inb.Options.(*option.TrojanInboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableInbound[option.Hysteria2User]:
-					if opts, ok := inb.Options.(*option.Hysteria2InboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableShadowsocksInbound:
-					if opts, ok := inb.Options.(*option.ShadowsocksInboundOptions); ok {
-						err = v.UpdateUsersByOptions(opts.Users)
-					}
-				case adapter.UpdatableInbound[option.TUICUser]:
-					if opts, ok := inb.Options.(*option.TUICInboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableInbound[option.AnyTLSUser]:
-					if opts, ok := inb.Options.(*option.AnyTLSInboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableInbound[option.MieruUser]:
-					if opts, ok := inb.Options.(*option.MieruInboundOptions); ok {
-						err = v.UpdateUsers(opts.Users)
-					}
-				case adapter.UpdatableInbound[auth.User]:
-					switch opts := inb.Options.(type) {
-					case *option.NaiveInboundOptions:
-						err = v.UpdateUsers(opts.Users)
-					case *option.SocksInboundOptions:
-						err = v.UpdateUsers(opts.Users)
-					case *option.HTTPMixedInboundOptions:
-						err = v.UpdateUsers(opts.Users)
-					}
-				}
-				if err == nil {
+				if err := tryUpdateInboundUsers(existing, inb); err == nil {
 					continue
+				} else {
+					nlog.Core().Warn("incremental update failed, falling back to recreate", "tag", tag, "error", err)
 				}
-				nlog.Core().Warn("incremental update failed, falling back to recreate", "tag", tag, "error", err)
 			}
 		}
 
@@ -376,23 +321,6 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	s.nodeConfig = nodeConfig
 	s.tls = tls
 	return nil
-}
-
-// registerTracker wires the ConnTracker to the current Router exactly once.
-// The ConnTracker handles both byte counting and optional rate limiting
-// in a single wrapper, so no additional trackers are needed.
-func (s *SingBox) registerTracker(ctx context.Context) {
-	if s.trackerRegistered {
-		return
-	}
-	router := service.FromContext[adapter.Router](ctx)
-	if router == nil {
-		return
-	}
-	if s.connTracker != nil {
-		router.AppendTracker(s.connTracker)
-	}
-	s.trackerRegistered = true
 }
 
 func (s *SingBox) Stop() {
@@ -434,7 +362,6 @@ func (s *SingBox) stop() {
 	}
 	s.box = nil
 	s.ctx = nil
-	s.trackerRegistered = false
 }
 
 // inboundConfigHash hashes only inbound-affecting fields of NodeSpec (excluding
@@ -449,19 +376,23 @@ func inboundConfigHash(nc *model.NodeSpec) string {
 	cp.CustomRoutes = nil
 	cp.CustomRouteRules = nil
 	cp.CustomOutbounds = nil
+	cp.KernelLogLevel = ""
+	cp.CertConfig = nil
+	cp.AutoTLS = false
+	cp.Domain = ""
 	return kernel.ComputeHash(&cp, nil)
 }
 
 func (s *SingBox) IsRunning() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.box != nil
 }
 
 // connTrackerSafe returns the connTracker when the kernel is running.
 func (s *SingBox) connTrackerSafe() *ConnTracker {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.box == nil {
 		return nil
 	}
@@ -486,6 +417,16 @@ func (s *SingBox) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) {
 	s.deviceLimitFunc = fn
 	if s.connTracker != nil {
 		s.connTracker.SetDeviceLimitFunc(fn)
+	}
+}
+
+// SetDeviceLimitRejectFunc configures a callback invoked when a connection is rejected for exceeding device limit.
+func (s *SingBox) SetDeviceLimitRejectFunc(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deviceLimitRejectFunc = fn
+	if s.connTracker != nil {
+		s.connTracker.SetDeviceLimitRejectFunc(fn)
 	}
 }
 
@@ -561,9 +502,6 @@ func (s *SingBox) AddUsers(users []model.UserSpec) (int, error) {
 		return 0, err
 	}
 	s.users = merged
-	if s.connTracker != nil {
-		s.connTracker.SetUserMap(buildUserMap(merged))
-	}
 	return len(toAdd), nil
 }
 
@@ -612,9 +550,6 @@ func (s *SingBox) RemoveUsers(users []model.UserSpec) (int, error) {
 	}
 	s.users = kept
 	ct := s.connTracker
-	if ct != nil {
-		ct.SetUserMap(buildUserMap(kept))
-	}
 	s.mu.Unlock()
 
 	if ct != nil {
@@ -666,9 +601,6 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 	}
 	s.users = users
 	ct := s.connTracker
-	if ct != nil {
-		ct.SetUserMap(buildUserMap(users))
-	}
 	s.mu.Unlock()
 
 	if ct != nil {
@@ -715,55 +647,11 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 	for _, inb := range opts.Inbounds {
 		tag := inb.Tag
 		if existing, ok := im.Get(tag); ok && existing.Type() == inb.Type {
-			// 未匹配接口或选项时保留错误，回退到重建入站。
-			err := fmt.Errorf("inbound update interface or options mismatch: %T / %T", existing, inb.Options)
-			switch v := existing.(type) {
-			case adapter.UpdatableInbound[option.VMessUser]:
-				if opts, ok := inb.Options.(*option.VMessInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.VLESSUser]:
-				if opts, ok := inb.Options.(*option.VLESSInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.TrojanUser]:
-				if opts, ok := inb.Options.(*option.TrojanInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.Hysteria2User]:
-				if opts, ok := inb.Options.(*option.Hysteria2InboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableShadowsocksInbound:
-				if opts, ok := inb.Options.(*option.ShadowsocksInboundOptions); ok {
-					err = v.UpdateUsersByOptions(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.TUICUser]:
-				if opts, ok := inb.Options.(*option.TUICInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.AnyTLSUser]:
-				if opts, ok := inb.Options.(*option.AnyTLSInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[option.MieruUser]:
-				if opts, ok := inb.Options.(*option.MieruInboundOptions); ok {
-					err = v.UpdateUsers(opts.Users)
-				}
-			case adapter.UpdatableInbound[auth.User]:
-				switch opts := inb.Options.(type) {
-				case *option.NaiveInboundOptions:
-					err = v.UpdateUsers(opts.Users)
-				case *option.SocksInboundOptions:
-					err = v.UpdateUsers(opts.Users)
-				case *option.HTTPMixedInboundOptions:
-					err = v.UpdateUsers(opts.Users)
-				}
-			}
-			if err == nil {
+			if err := tryUpdateInboundUsers(existing, inb); err == nil {
 				continue
+			} else {
+				nlog.Core().Warn("incremental update failed, recreating inbound", "tag", tag, "error", err)
 			}
-			nlog.Core().Warn("incremental update failed, recreating inbound", "tag", tag, "error", err)
 		}
 
 		_ = im.Remove(tag)
@@ -780,6 +668,55 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 
 	nlog.Core().Debug("sing-box users hot-swapped", "users", len(users))
 	return nil
+}
+
+// tryUpdateInboundUsers attempts non-disruptive user hot-swap via sing-box's UpdatableInbound.
+func tryUpdateInboundUsers(existing adapter.Inbound, inb option.Inbound) error {
+	err := fmt.Errorf("inbound update interface or options mismatch: %T / %T", existing, inb.Options)
+	switch v := existing.(type) {
+	case adapter.UpdatableInbound[option.VMessUser]:
+		if opts, ok := inb.Options.(*option.VMessInboundOptions); ok {
+			err = v.UpdateUsers(opts.Users)
+		}
+	case adapter.UpdatableInbound[option.VLESSUser]:
+		if opts, ok := inb.Options.(*option.VLESSInboundOptions); ok {
+			err = v.UpdateUsers(opts.Users)
+		}
+	case adapter.UpdatableInbound[option.TrojanUser]:
+		if opts, ok := inb.Options.(*option.TrojanInboundOptions); ok {
+			err = v.UpdateUsers(opts.Users)
+		}
+	case adapter.UpdatableInbound[option.Hysteria2User]:
+		if opts, ok := inb.Options.(*option.Hysteria2InboundOptions); ok {
+			err = v.UpdateUsers(opts.Users)
+		}
+	case adapter.UpdatableShadowsocksInbound:
+		if opts, ok := inb.Options.(*option.ShadowsocksInboundOptions); ok {
+			err = v.UpdateUsersByOptions(opts.Users)
+		}
+	case adapter.UpdatableInbound[option.TUICUser]:
+		if opts, ok := inb.Options.(*option.TUICInboundOptions); ok {
+			err = v.UpdateUsers(opts.Users)
+		}
+	case adapter.UpdatableInbound[option.AnyTLSUser]:
+		if opts, ok := inb.Options.(*option.AnyTLSInboundOptions); ok {
+			err = v.UpdateUsers(opts.Users)
+		}
+	case adapter.UpdatableInbound[option.MieruUser]:
+		if opts, ok := inb.Options.(*option.MieruInboundOptions); ok {
+			err = v.UpdateUsers(opts.Users)
+		}
+	case adapter.UpdatableInbound[auth.User]:
+		switch opts := inb.Options.(type) {
+		case *option.NaiveInboundOptions:
+			err = v.UpdateUsers(opts.Users)
+		case *option.SocksInboundOptions:
+			err = v.UpdateUsers(opts.Users)
+		case *option.HTTPMixedInboundOptions:
+			err = v.UpdateUsers(opts.Users)
+		}
+	}
+	return err
 }
 
 // ─── Observability ──────────────────────────────────────────────────────────

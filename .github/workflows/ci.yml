@@ -2,10 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [dev, fix-dev]
+    branches: [dev, fix-dev, sing-box]
     tags: ["v*"]
   pull_request:
-    branches: [dev]
+    branches: [dev, sing-box]
   workflow_dispatch:
 
 permissions:
@@ -70,81 +70,11 @@ jobs:
             xbctl-linux-${{ matrix.goarch }}
           if-no-files-found: error
 
-  docker-test:
-    name: Test Docker build
-    runs-on: ubuntu-latest
-    needs: build
-    outputs:
-      publish: ${{ steps.metadata.outputs.publish }}
-      latest: ${{ steps.metadata.outputs.latest }}
-    permissions:
-      contents: read
-      packages: write
-    concurrency:
-      group: docker-publish-${{ github.event_name == 'push' && (github.ref == 'refs/heads/dev' || startsWith(github.ref, 'refs/tags/v')) && 'release' || github.run_id }}
-      cancel-in-progress: false
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: linux-*
-          merge-multiple: true
-          path: dist
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/dev' || startsWith(github.ref, 'refs/tags/v'))
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Prepare image metadata
-        id: metadata
-        env:
-          REF: ${{ github.ref }}
-          REF_NAME: ${{ github.ref_name }}
-          SHA: ${{ github.sha }}
-          EVENT_NAME: ${{ github.event_name }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          image=ghcr.io/coder6380/xboard-node
-          tags="$image:ci"
-          publish=false
-          latest=false
-          if [ "$EVENT_NAME" = push ] && [ "$REF" = refs/heads/dev ]; then
-            current=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/dev" --jq .object.sha)
-            if [ "$current" = "$SHA" ]; then
-              publish=true
-              tags="$image:dev"
-            fi
-          elif [ "$EVENT_NAME" = push ] && [[ "$REF" = refs/tags/v* ]]; then
-            publish=true
-            tags="$image:$REF_NAME"
-            git fetch --force --tags
-            highest=$(git tag -l 'v*' --sort=-version:refname | tr -d '\r' | { IFS= read -r line; printf '%s' "$line"; })
-            if [ "$REF_NAME" = "$highest" ]; then
-              tags="$tags,$image:latest"
-              latest=true
-            fi
-          fi
-          echo "tags=$tags" >> "$GITHUB_OUTPUT"
-          echo "publish=$publish" >> "$GITHUB_OUTPUT"
-          echo "latest=$latest" >> "$GITHUB_OUTPUT"
-      - name: Build and optionally push image
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: Dockerfile.release
-          platforms: linux/amd64,linux/arm64
-          push: ${{ steps.metadata.outputs.publish == 'true' }}
-          tags: ${{ steps.metadata.outputs.tags }}
-
   publish:
     name: Publish
-    if: needs.docker-test.outputs.publish == 'true'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/dev' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
-    needs: docker-test
+    needs: build
     permissions:
       contents: write
     concurrency:
@@ -152,29 +82,58 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
+      - name: Prepare release metadata
+        id: metadata
+        env:
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          publish=false
+          latest=false
+          if [ "$REF" = refs/heads/dev ]; then
+            current=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/dev" --jq .object.sha)
+            if [ "$current" = "$SHA" ]; then
+              publish=true
+            fi
+          elif [[ "$REF" = refs/tags/v* ]]; then
+            publish=true
+            git fetch --force --tags
+            highest=$(git -c versionsort.suffix=- tag -l 'v*' --sort=-version:refname | tr -d '\r' | { IFS= read -r line; printf '%s' "$line"; })
+            if [[ "$REF_NAME" != *-* ]] && [ "$REF_NAME" = "$highest" ]; then
+              latest=true
+            fi
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
+        if: steps.metadata.outputs.publish == 'true'
         with:
           pattern: linux-*
           merge-multiple: true
           path: dist
       - name: Verify release files
+        if: steps.metadata.outputs.publish == 'true'
         run: |
           for file in xboard-node-linux-amd64 xboard-node-linux-arm64 xbctl-linux-amd64 xbctl-linux-arm64; do
             test -s "dist/$file" || { echo "Missing or empty: $file" >&2; exit 1; }
           done
       - name: Move development tag to built commit
-        if: github.ref == 'refs/heads/dev'
+        if: steps.metadata.outputs.publish == 'true' && github.ref == 'refs/heads/dev'
         env:
           SHA: ${{ github.sha }}
         run: |
           git tag -f dev "$SHA"
           git push origin refs/tags/dev --force
       - name: Publish release
+        if: steps.metadata.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref == 'refs/heads/dev' && 'dev' || github.ref_name }}
           prerelease: ${{ github.ref == 'refs/heads/dev' }}
-          make_latest: ${{ needs.docker-test.outputs.latest }}
+          make_latest: ${{ steps.metadata.outputs.latest }}
           fail_on_unmatched_files: true
           files: |
             dist/xboard-node-linux-amd64

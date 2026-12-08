@@ -199,7 +199,7 @@ func TestACMEFingerprint(t *testing.T) {
 		{"domain", func(c *config.CertConfig) { c.Domain = "b.example.com" }, true},
 		{"mode", func(c *config.CertConfig) { c.CertMode = "http" }, true},
 		{"email", func(c *config.CertConfig) { c.Email = "other@example.com" }, true},
-		{"provider", func(c *config.CertConfig) { c.DNSProvider = "alidns" }, true},
+		{"provider", func(c *config.CertConfig) { c.DNSProvider = "cf" }, true},
 		{"env_value", func(c *config.CertConfig) { c.DNSEnv = map[string]string{"CLOUDFLARE_API_TOKEN": "other"} }, true},
 		{"env_key_only", func(c *config.CertConfig) { c.DNSEnv = map[string]string{"OTHER": "tok"} }, true},
 	}
@@ -1051,5 +1051,30 @@ func TestManager_ReconfigureRollbackRestoresDiskPEM(t *testing.T) {
 	}
 	if !bytes.Equal(diskCert, oldCert) || !bytes.Equal(diskKey, oldKey) {
 		t.Fatal("expected rollback to restore old cert/key on disk")
+	}
+}
+
+func TestCloudflareOnlyDNSProvider(t *testing.T) {
+	for _, name := range []string{"cloudflare", "cf", "Cloudflare", " CF "} {
+		if !SupportsDNSProvider(name) {
+			t.Errorf("SupportsDNSProvider(%q) = false, want true", name)
+		}
+		if _, err := newDNSProviderFor(config.CertConfig{
+			DNSProvider: name,
+			DNSEnv:      map[string]string{"CF_API_TOKEN": "tok"},
+		}); err != nil {
+			t.Errorf("newDNSProviderFor(%q): %v", name, err)
+		}
+	}
+	for _, name := range []string{"", "alidns", "route53", "unknown"} {
+		if SupportsDNSProvider(name) {
+			t.Errorf("SupportsDNSProvider(%q) = true, want false", name)
+		}
+		if _, err := newDNSProviderFor(config.CertConfig{DNSProvider: name}); err == nil {
+			t.Errorf("newDNSProviderFor(%q) succeeded, want error", name)
+		}
+	}
+	if _, err := newDNSProviderFor(config.CertConfig{DNSProvider: "cloudflare"}); err == nil {
+		t.Fatal("expected missing token error for cloudflare")
 	}
 }

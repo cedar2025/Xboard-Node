@@ -158,8 +158,8 @@ type WSClientConfig struct {
 }
 
 // WSClient connects to the panel's Workerman WS server using native WebSocket.
-// Authentication is done via query parameters (token + node_id) during the
-// WebSocket handshake — no separate auth step needed.
+// Authentication is done via query parameters (token + node_id or machine_id) during
+// the WebSocket handshake — no separate auth step needed.
 type WSClient struct {
 	wsURL    string // base WS URL, e.g. ws://panel.example.com:8076
 	token    string
@@ -194,6 +194,9 @@ func NewWSClient(wsURL string, token string, nodeID int, cfg WSClientConfig, onE
 	}
 	if cfg.BackoffMax == 0 {
 		cfg.BackoffMax = 60 * time.Second
+	}
+	if cfg.BackoffInitial > cfg.BackoffMax {
+		cfg.BackoffInitial = cfg.BackoffMax
 	}
 	return &WSClient{
 		wsURL:    wsURL,
@@ -280,7 +283,7 @@ func (w *WSClient) connect(ctx context.Context) error {
 	}
 	u.RawQuery = q.Encode()
 
-	nlog.Core().Debug("ws connecting", "url", u.String())
+	nlog.Core().Debug("ws connecting", "url", w.wsURL)
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: w.cfg.HandshakeTimeout,
@@ -554,7 +557,9 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		event.Nodes = p.Nodes
 	}
 
-	w.onEvent(event)
+	if w.onEvent != nil {
+		w.onEvent(event)
+	}
 }
 
 // SendDeviceReport sends local device snapshot to panel via WS.
@@ -587,23 +592,6 @@ func (w *WSClient) SendDeviceReportForNode(nodeID int, devices map[int][]string)
 	}
 
 	w.tryWrite(msg, "ws write channel full, skipping device report")
-}
-
-// SendNodeStatus sends a node.status event with the given node_id (machine mode).
-func (w *WSClient) SendNodeStatus(nodeID int, stats map[string]interface{}) {
-	if !w.connected.Load() || stats == nil {
-		return
-	}
-	if nodeID > 0 {
-		stats["node_id"] = nodeID
-	}
-	data, _ := json.Marshal(stats)
-	msg := wsMessage{
-		Event:     "node.status",
-		Data:      data,
-		Timestamp: time.Now().Unix(),
-	}
-	w.tryWrite(msg, "ws write channel full, skipping node status")
 }
 
 // SendRaw sends a raw message to the panel via WebSocket.

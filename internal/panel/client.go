@@ -80,21 +80,6 @@ func (c *Client) ForNode(nodeID int) *Client {
 	}
 }
 
-// ResetConfigETag clears the cached config ETag so the next GetConfig call
-// returns a full response instead of 304. Used by machine mode after a
-// pre-fetch to probe the transport type.
-func (c *Client) ResetConfigETag() {
-	c.etagMu.Lock()
-	defer c.etagMu.Unlock()
-	c.configETag = ""
-	c.configETagGen++
-}
-
-// Handshake calls the new v2 API to get WS config + initial data in one shot.
-func (c *Client) Handshake() (*HandshakeResponse, error) {
-	return c.HandshakeContext(context.Background())
-}
-
 // HandshakeContext calls the v2 handshake API honoring ctx cancellation.
 func (c *Client) HandshakeContext(ctx context.Context) (*HandshakeResponse, error) {
 	resp, err := c.doRequestContext(ctx, "POST", "/api/v2/server/handshake", nil, "")
@@ -383,11 +368,6 @@ func (c *Client) ResetETags() {
 	c.userETagGen++
 }
 
-// GetMachineNodes fetches the list of active nodes bound to this machine.
-func (c *Client) GetMachineNodes() (*MachineNodesResponse, error) {
-	return c.GetMachineNodesContext(context.Background())
-}
-
 // GetMachineNodesContext fetches the list of active nodes bound to this machine
 // honoring ctx cancellation.
 func (c *Client) GetMachineNodesContext(ctx context.Context) (*MachineNodesResponse, error) {
@@ -407,12 +387,6 @@ func (c *Client) GetMachineNodesContext(ctx context.Context) (*MachineNodesRespo
 		return nil, fmt.Errorf("decode machine nodes: %w", err)
 	}
 	return &out, nil
-}
-
-// ReportMachineStatus sends machine-level load metrics to the panel.
-// netIn/netOut are bytes/sec; negative values mean "unavailable" (first sample).
-func (c *Client) ReportMachineStatus(cpu float64, mem, swap, disk [2]uint64, netIn, netOut float64) error {
-	return c.ReportMachineStatusContext(context.Background(), cpu, mem, swap, disk, netIn, netOut)
 }
 
 // ReportMachineStatusContext sends machine-level load metrics to the panel
@@ -489,10 +463,6 @@ func (c *Client) postJSONContext(ctx context.Context, path string, payload map[s
 		return fmt.Errorf("status %d: %s", resp.StatusCode, respBody)
 	}
 	return nil
-}
-
-func (c *Client) doRequest(method, path string, body []byte, ifNoneMatch string) (*http.Response, error) {
-	return c.doRequestContext(context.Background(), method, path, body, ifNoneMatch)
 }
 
 func (c *Client) doRequestContext(ctx context.Context, method, path string, body []byte, ifNoneMatch string) (*http.Response, error) {

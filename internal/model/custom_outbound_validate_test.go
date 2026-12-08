@@ -9,7 +9,6 @@ func TestValidateCustomOutbounds(t *testing.T) {
 	tests := []struct {
 		name      string
 		outbounds []OutboundConfig
-		kernel    string
 		wantErr   string
 	}{
 		{
@@ -18,12 +17,10 @@ func TestValidateCustomOutbounds(t *testing.T) {
 				{Tag: "warp", Protocol: "wireguard", Settings: map[string]any{"server": "1.1.1.1", "server_port": 2408, "private_key": "pk"}},
 				{Tag: "proxy", Protocol: "socks", ProxyTag: "warp", Settings: map[string]any{"server": "2.2.2.2", "server_port": 1080}},
 			},
-			kernel: "singbox",
 		},
 		{
 			name:      "valid native vmess settings preserved",
 			outbounds: []OutboundConfig{{Tag: "vmess-native", Protocol: "vmess", Settings: map[string]any{"vnext": []any{map[string]any{"address": "1.1.1.1", "port": 443}}}}},
-			kernel:    "xray",
 		},
 		{
 			name:      "missing tag",
@@ -60,19 +57,11 @@ func TestValidateCustomOutbounds(t *testing.T) {
 		{
 			name:      "singbox direct with interface",
 			outbounds: []OutboundConfig{{Tag: "wg-egress", Protocol: "direct", Settings: map[string]any{"bind_interface": "wg0"}}},
-			kernel:    "singbox",
 		},
 		{
-			name:      "direct is not an xray protocol",
-			outbounds: []OutboundConfig{{Tag: "wg-egress", Protocol: "direct", Settings: map[string]any{"bind_interface": "wg0"}}},
-			kernel:    "xray",
-			wantErr:   `custom_outbounds[0].protocol "direct" is not supported by kernel "xray"`,
-		},
-		{
-			name:      "unsupported protocol for kernel",
-			outbounds: []OutboundConfig{{Tag: "hy2", Protocol: "hysteria2", Settings: map[string]any{"server": "2.2.2.2", "server_port": 8443}}},
-			kernel:    "xray",
-			wantErr:   `custom_outbounds[0].protocol "hysteria2" is not supported by kernel "xray"`,
+			name:      "unsupported protocol",
+			outbounds: []OutboundConfig{{Tag: "hy2", Protocol: "hysteria", Settings: map[string]any{"server": "2.2.2.2", "server_port": 8443}}},
+			wantErr:   `custom_outbounds[0].protocol "hysteria" is not supported`,
 		},
 		{
 			name:      "missing settings",
@@ -99,11 +88,24 @@ func TestValidateCustomOutbounds(t *testing.T) {
 			outbounds: []OutboundConfig{{Tag: "proxy", Protocol: "socks", Settings: map[string]any{"server": "2.2.2.2", "serverPort": 70000}}},
 			wantErr:   "custom_outbounds[0].settings.serverPort must be between 1 and 65535",
 		},
+		{
+			name: "proxy_tag multi-hop cycle",
+			outbounds: []OutboundConfig{
+				{Tag: "a", Protocol: "socks", ProxyTag: "b", Settings: map[string]any{"server": "1.1.1.1", "server_port": 1080}},
+				{Tag: "b", Protocol: "socks", ProxyTag: "a", Settings: map[string]any{"server": "2.2.2.2", "server_port": 1080}},
+			},
+			wantErr: "proxy_tag introduces a cycle",
+		},
+		{
+			name:      "int64 overflow port",
+			outbounds: []OutboundConfig{{Tag: "proxy", Protocol: "socks", Settings: map[string]any{"server": "2.2.2.2", "server_port": int64(1<<32 + 80)}}},
+			wantErr:   "custom_outbounds[0].settings.server_port must be between 1 and 65535",
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := ValidateCustomOutboundsForKernel(tc.outbounds, tc.kernel, nil)
+			err := ValidateCustomOutbounds(tc.outbounds)
 			if tc.wantErr == "" && err != nil {
 				t.Fatalf("expected no error, got %v", err)
 			}

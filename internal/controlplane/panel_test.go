@@ -17,7 +17,7 @@ func TestPanelControlPlaneInitialRejectsInvalidCustomOutbounds(t *testing.T) {
 	server := newPanelTestServer(`{"protocol":"shadowsocks","server_port":8388,"custom_outbounds":[{"tag":"proxy","protocol":"socks","proxy_tag":"missing","settings":{"server":"2.2.2.2","server_port":1080}}]}`)
 	defer server.Close()
 
-	cp := NewPanelControlPlane(config.PanelConfig{URL: server.URL, Token: "token", NodeID: 1}, config.WSConfig{}, config.KernelConfig{Type: "singbox"})
+	cp := NewPanelControlPlane(config.PanelConfig{URL: server.URL, Token: "token", NodeID: 1}, config.WSConfig{}, config.KernelConfig{})
 	_, err := cp.Initial(context.Background(), nil, nil, nil)
 	if err == nil {
 		t.Fatal("expected error, got nil")
@@ -31,7 +31,7 @@ func TestPanelControlPlanePollRejectsInvalidCustomOutbounds(t *testing.T) {
 	server := newPanelTestServer(`{"protocol":"shadowsocks","server_port":8388,"custom_outbounds":[{"tag":"proxy","protocol":"socks","proxy_tag":"missing","settings":{"server":"2.2.2.2","server_port":1080}}]}`)
 	defer server.Close()
 
-	cp := NewPanelControlPlane(config.PanelConfig{URL: server.URL, Token: "token", NodeID: 1}, config.WSConfig{}, config.KernelConfig{Type: "singbox"})
+	cp := NewPanelControlPlane(config.PanelConfig{URL: server.URL, Token: "token", NodeID: 1}, config.WSConfig{}, config.KernelConfig{})
 	_, err := cp.Poll(context.Background())
 	if err == nil {
 		t.Fatal("expected error, got nil")
@@ -79,9 +79,9 @@ func TestPollRetriesDiscardedSnapshots(t *testing.T) {
 				cfg := config.PanelConfig{URL: server.URL, Token: "token", NodeID: 1}
 				var poll func(context.Context) (Snapshot, error)
 				if mode == "machine" {
-					poll = NewMachinePanelControlPlane(panelapi.NewClient(cfg), config.KernelConfig{Type: "singbox"}, nil, nil).Poll
+					poll = NewMachinePanelControlPlane(panelapi.NewClient(cfg), config.KernelConfig{}, nil, nil).Poll
 				} else {
-					poll = NewPanelControlPlane(cfg, config.WSConfig{}, config.KernelConfig{Type: "singbox"}).Poll
+					poll = NewPanelControlPlane(cfg, config.WSConfig{}, config.KernelConfig{}).Poll
 				}
 				ctx := context.Background()
 				if failure == "canceled" {
@@ -114,7 +114,7 @@ func TestTranslateWSEventRejectsInvalidCustomOutbounds(t *testing.T) {
 				{Tag: "proxy", Protocol: "socks", ProxyTag: "missing", Settings: map[string]any{"server": "2.2.2.2", "server_port": 1080}},
 			},
 		},
-	}, config.KernelConfig{Type: "singbox"})
+	}, config.KernelConfig{})
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -140,21 +140,21 @@ func newPanelTestServer(configBody string) *httptest.Server {
 	return httptest.NewServer(mux)
 }
 
-func TestTranslateWSEventRejectsUnsupportedProtocolForKernel(t *testing.T) {
+func TestTranslateWSEventRejectsUnsupportedProtocol(t *testing.T) {
 	_, err := TranslateWSEvent(panelapi.WSEvent{
 		Type: panelapi.WSEventSyncConfig,
 		Config: &panelapi.NodeConfig{
 			Protocol:   "shadowsocks",
 			ServerPort: 8388,
 			CustomOutbounds: []panelapi.OutboundConfig{
-				{Tag: "hy2", Protocol: "hysteria2", Settings: map[string]any{"server": "2.2.2.2", "server_port": 8443}},
+				{Tag: "hy", Protocol: "hysteria", Settings: map[string]any{"server": "2.2.2.2", "server_port": 8443}},
 			},
 		},
-	}, config.KernelConfig{Type: "xray"})
+	}, config.KernelConfig{})
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
-	if !strings.Contains(err.Error(), `translate node config: validate custom outbounds: custom_outbounds[0].protocol "hysteria2" is not supported by kernel "xray"`) {
+	if !strings.Contains(err.Error(), `translate node config: validate custom outbounds: custom_outbounds[0].protocol "hysteria" is not supported`) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
@@ -195,7 +195,7 @@ func TestTranslateWSEventConfigIsolationAndError(t *testing.T) {
 		Protocol: "shadowsocks", ServerPort: 8388, ListenIP: "127.0.0.1",
 		NetworkSettings: map[string]interface{}{"path": "/original"},
 	}}
-	got, err := TranslateWSEvent(input, config.KernelConfig{Type: "singbox"})
+	got, err := TranslateWSEvent(input, config.KernelConfig{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -211,7 +211,7 @@ func TestTranslateWSEventConfigIsolationAndError(t *testing.T) {
 		}},
 		Users: []panelapi.User{{ID: 17}},
 	}
-	badGot, err := TranslateWSEvent(badInput, config.KernelConfig{Type: "singbox"})
+	badGot, err := TranslateWSEvent(badInput, config.KernelConfig{})
 	if err == nil || !reflect.DeepEqual(badGot, Event{}) {
 		t.Fatalf("expected zero event and error, got (%#v, %v)", badGot, err)
 	}

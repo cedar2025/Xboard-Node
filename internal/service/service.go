@@ -14,12 +14,10 @@ import (
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/cert"
-	"github.com/cedar2025/xboard-node/internal/cert/dnsproviders"
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/controlplane"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/kernel/singbox"
-	"github.com/cedar2025/xboard-node/internal/kernel/xray"
 	"github.com/cedar2025/xboard-node/internal/limiter"
 	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/cedar2025/xboard-node/internal/monitor"
@@ -83,7 +81,7 @@ type Service struct {
 	machineMailbox   *controlplane.NodeMailbox
 	machineMailboxCh <-chan struct{}
 
-	// metricsMu: lastUsers, lastConfig, wsClient, wsDisconnectAt (buildMetrics vs main loop).
+	// metricsMu: lastUsers, wsClient (buildMetrics vs main loop).
 	metricsMu sync.RWMutex
 }
 
@@ -157,21 +155,16 @@ func NewWithControlPlane(cfg *config.Config, cp controlplane.ControlPlane) *Serv
 func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 	certMgr := cert.NewManager(cfg.Cert)
 
-	var k kernel.Kernel
-	switch strings.ToLower(strings.TrimSpace(cfg.Kernel.Type)) {
-	case "singbox", "sing-box":
-		k = singbox.New(cfg.Kernel)
-	case "xray", "xray-core":
-		k = xray.New(cfg.Kernel)
-	default:
-		nlog.Core().Warn("unsupported kernel type, defaulting to sing-box", "type", cfg.Kernel.Type)
-		k = singbox.New(cfg.Kernel)
-	}
+	k := singbox.New(cfg.Kernel)
 
 	l := limiter.New()
 	st := limiter.NewSpeedTracker(l)
 	tr := tracker.New()
 	tr.SetTrackInterval(effectiveTrackInterval(cfg.Node.TrackInterval))
+
+	k.SetSpeedLimitFunc(st.GetLimiter)
+	k.SetDeviceLimitFunc(l.GetDeviceLimitByUUID)
+	k.SetDeviceLimitRejectFunc(l.RecordDeviceLimitEvent)
 
 	return &Service{
 		cfg:              cfg,
@@ -259,7 +252,7 @@ func (s *Service) Run(ctx context.Context) error {
 			s.pushReportAsync()
 
 		case <-deviceReportTicker.C:
-			s.reportDevices()
+			s.sendDeviceBatch()
 
 		case <-pullTicker.C:
 			s.checkCertRenewal(ctx)
@@ -326,11 +319,12 @@ func (s *Service) initialSetup(ctx context.Context) error {
 			// In machine mode a shared WS client may be available before the first
 			// per-node snapshot arrives. In that case we wait for subsequent WS/REST
 			// updates instead of failing startup.
+			s.markMailboxReadyAndDrain(ctx)
 			return nil
 		}
 		return fmt.Errorf("initial config is nil")
 	}
-	if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), bootstrap.Config, s.cert.TLSCert()); err != nil {
+	if err := validateNodeRuntime(s.kernel.Protocols(), bootstrap.Config, s.cert.TLSCert()); err != nil {
 		return err
 	}
 
@@ -484,13 +478,13 @@ func (s *Service) resetSourceETags() {
 func (s *Service) requestWSResync(ctx context.Context, reason string) {
 	s.wsResyncVersion++
 	s.resetSourceETags()
-	if !s.wsResyncPending.CompareAndSwap(false, true) {
-		return
-	}
-	if s.nodeLog != nil {
-		s.nodeLog.Warn("ws state may be stale, scheduling REST reconciliation", "reason", reason)
-	} else {
-		nlog.Core().Warn("ws state may be stale, scheduling REST reconciliation", "reason", reason)
+	wasPending := s.wsResyncPending.Swap(true)
+	if !wasPending {
+		if s.nodeLog != nil {
+			s.nodeLog.Warn("ws state may be stale, scheduling REST reconciliation", "reason", reason)
+		} else {
+			nlog.Core().Warn("ws state may be stale, scheduling REST reconciliation", "reason", reason)
+		}
 	}
 	s.pullViaAPIAsync(ctx)
 }
@@ -657,7 +651,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		if newConfigHash == s.lastConfigHash {
 			return
 		}
-		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), event.Config, s.cert.TLSCert()); err != nil {
+		if err := validateNodeRuntime(s.kernel.Protocols(), event.Config, s.cert.TLSCert()); err != nil {
 			nlog.Core().Warn("ws config validation failed, ignoring update", "error", err)
 			return
 		}
@@ -678,7 +672,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 		} else {
 			s.lastConfigHash = newConfigHash
 		}
-		s.applyChanges(ctx, true, false)
+		s.applyChanges(ctx, true)
 
 	case controlplane.EventSyncUsers:
 		if event.Users == nil {
@@ -736,7 +730,7 @@ func (s *Service) checkCertRenewal(ctx context.Context) {
 		s.certReloadPending = false
 		return
 	}
-	s.applyChanges(ctx, true, false)
+	s.applyChanges(ctx, true)
 	if !s.kernelStateUnknown {
 		s.certReloadPending = false
 	}
@@ -838,7 +832,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	configChanged := false
 
 	if result.config != nil {
-		if err := validateNodeRuntime(s.cfg, s.kernel.Protocols(), result.config, s.cert.TLSCert()); err != nil {
+		if err := validateNodeRuntime(s.kernel.Protocols(), result.config, s.cert.TLSCert()); err != nil {
 			nlog.Core().Warn("runtime config validation failed", "error", err)
 			s.invalidatePollCache()
 			result.config = nil
@@ -852,15 +846,11 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 			s.metricsMu.Lock()
 			s.lastConfig = result.config
 			s.metricsMu.Unlock()
-			certChanged, certErr := s.applyRemoteOverrides(ctx, result.config)
-			if certErr != nil {
+			if _, certErr := s.applyRemoteOverrides(ctx, result.config); certErr != nil {
 				s.lastConfigHash = ""
 				s.invalidatePollCache()
 			} else {
 				s.lastConfigHash = result.configHash
-			}
-			if certChanged {
-				configChanged = true
 			}
 		}
 	}
@@ -880,7 +870,7 @@ func (s *Service) applyPullResult(ctx context.Context, result pullResult) {
 	}
 
 	if configChanged {
-		applied := s.applyChanges(ctx, true, false)
+		applied := s.applyChanges(ctx, true)
 		if !applied && usersPrepared {
 			// 仅恢复服务侧缓存；失败的内核操作可能已经部分生效。
 			s.restoreUserState(prevUsers, prevUserHash)
@@ -1074,17 +1064,21 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 			return
 		}
 
+		uuidRotated := false
 		for _, delta := range deltaUsers {
 			for _, old := range s.lastUsers {
 				if old.ID == delta.ID && old.UUID != delta.UUID {
-					if _, err := s.kernel.RemoveUsers([]model.UserSpec{old}); err != nil {
-						nlog.Core().Warn("failed to remove previous user, applying full update", "user", old.ID, "error", err)
-						s.applyUserUpdate(ctx, merged, "")
-						return
-					}
+					uuidRotated = true
 					break
 				}
 			}
+			if uuidRotated {
+				break
+			}
+		}
+		if uuidRotated {
+			s.applyUserUpdate(ctx, merged, "")
+			return
 		}
 
 		prevUsers, prevHash := s.prepareUserState(merged)
@@ -1219,7 +1213,7 @@ func subtractUsers(base, delta []model.UserSpec) []model.UserSpec {
 // handled by applyUserUpdate/applyUserDelta directly via the atomic user API.
 // Returns true if the kernel update (or zero-user stop) succeeded, or false if
 // startKernel failed.
-func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged bool) bool {
+func (s *Service) applyChanges(ctx context.Context, configChanged bool) bool {
 	if !configChanged {
 		return true
 	}
@@ -1252,7 +1246,7 @@ func (s *Service) applyChanges(ctx context.Context, configChanged, usersChanged 
 
 	// If config changed, delegate to kernel.Reload. The kernel implementation
 	// decides whether to hot-swap users, reconstruct inbounds, or restart itself.
-	if configChanged && s.kernel.IsRunning() {
+	if s.kernel.IsRunning() {
 		s.trackAndEnforce(ctx)
 		if err := s.kernel.Reload(s.lastConfig, s.lastUsers, s.cert.TLSCert()); err != nil {
 			nlog.Core().Warn(fmt.Sprintf("reload failed, restarting: %v", err))
@@ -1321,8 +1315,9 @@ func (s *Service) pushReportAsync() {
 	}
 	done := make(chan struct{})
 	s.pushDone = done
-	payload := s.makeReport()
 	s.pushMu.Unlock()
+
+	payload := s.makeReport()
 
 	go func() {
 		if err := s.sendReport(payload); err != nil {
@@ -1341,15 +1336,11 @@ func (s *Service) pushReportAsync() {
 func (s *Service) makeReport() controlplane.ReportPayload {
 	traffic := s.tracker.FlushTraffic()
 	alive := s.tracker.FlushAliveIPs()
-	aliveCopy := make(map[int][]string, len(alive))
-	for id, ips := range alive {
-		aliveCopy[id] = append([]string(nil), ips...)
-	}
 	online := s.tracker.CurrentOnline()
 	status := monitor.Collect()
 	metrics := s.buildMetrics(status)
 	metrics["kernel_status"] = s.kernel.IsRunning()
-	return controlplane.ReportPayload{Traffic: traffic, Alive: aliveCopy, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}
+	return controlplane.ReportPayload{Traffic: traffic, Alive: alive, Online: online, CPU: status.CPU, Mem: [2]uint64{status.MemTotal, status.MemUsed}, Swap: [2]uint64{status.SwapTotal, status.SwapUsed}, Disk: [2]uint64{status.DiskTotal, status.DiskUsed}, Metrics: metrics}
 }
 
 func (s *Service) sendReport(payload controlplane.ReportPayload) error {
@@ -1478,8 +1469,12 @@ func computeConfigHash(cfg *model.NodeSpec) string {
 	h := sha256.New()
 	// We marshal the entire config to be safe. Node config updates are low-frequency,
 	// so the robustness of capturing all fields outweighs the micro-performance of manual hashing.
-	data, _ := json.Marshal(cfg)
-	h.Write(data)
+	if data, err := json.Marshal(cfg); err == nil {
+		h.Write(data)
+	} else {
+		nlog.Core().Warn("failed to marshal node config for hash, using fallback", "error", err)
+		fmt.Fprintf(h, "%#v", cfg)
+	}
 	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
@@ -1522,21 +1517,16 @@ func (s *Service) sendDeviceBatch() {
 	nlog.Core().Debug("device snapshot sent", "users", len(devices))
 }
 
-// reportDevices periodically reports device snapshot to panel.
-func (s *Service) reportDevices() {
-	s.sendDeviceBatch()
-}
-
 // ─── Runtime validation ─────────────────────────────────────────────────
 
-func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model.NodeSpec, tls kernel.TLSCert) error {
+func validateNodeRuntime(supportedProtocols []string, spec *model.NodeSpec, tls kernel.TLSCert) error {
 	if spec == nil {
 		return fmt.Errorf("node spec is nil")
 	}
-	if !containsString(kcfgSupported, spec.Protocol) {
-		return fmt.Errorf("protocol %q is not supported by kernel %q", spec.Protocol, cfg.Kernel.Type)
+	if !containsString(supportedProtocols, spec.Protocol) {
+		return fmt.Errorf("protocol %q is not supported", spec.Protocol)
 	}
-	if err := validateTLSRequirements(spec, tls, cfgKernelType(cfg)); err != nil {
+	if err := validateTLSRequirements(spec, tls); err != nil {
 		return err
 	}
 	if err := validateRuntimeCertConfig(spec); err != nil {
@@ -1545,7 +1535,7 @@ func validateNodeRuntime(cfg *config.Config, kcfgSupported []string, spec *model
 	return nil
 }
 
-func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert, kernelType string) error {
+func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert) error {
 	needsCert := false
 	switch spec.Protocol {
 	case "hysteria", "hysteria2", "tuic", "anytls":
@@ -1559,7 +1549,7 @@ func validateTLSRequirements(spec *model.NodeSpec, tls kernel.TLSCert, kernelTyp
 		return fmt.Errorf("protocol %q requires TLS certificate files", spec.Protocol)
 	}
 	if spec.TLS == 2 {
-		if err := validateRealityRequirements(spec, kernelType); err != nil {
+		if err := validateRealityRequirements(spec); err != nil {
 			return err
 		}
 	}
@@ -1602,13 +1592,13 @@ func validateRuntimeCertConfig(spec *model.NodeSpec) error {
 	if provider == "" {
 		return fmt.Errorf("dns cert mode requires cert_config.dns_provider")
 	}
-	if _, ok := dnsproviders.Get(provider); !ok {
-		return fmt.Errorf("unsupported cert_config.dns_provider %q (supported: %s)", provider, strings.Join(dnsproviders.CanonicalNames(), ", "))
+	if !cert.SupportsDNSProvider(provider) {
+		return fmt.Errorf("unsupported cert_config.dns_provider %q (supported: cloudflare)", provider)
 	}
 	return nil
 }
 
-func validateRealityRequirements(spec *model.NodeSpec, _ string) error {
+func validateRealityRequirements(spec *model.NodeSpec) error {
 	if spec.TLSSettings == nil {
 		return fmt.Errorf("reality tls requires tls_settings")
 	}
@@ -1622,13 +1612,6 @@ func validateRealityRequirements(spec *model.NodeSpec, _ string) error {
 		return fmt.Errorf("reality tls requires tls_settings.server_name or tls_settings.dest")
 	}
 	return nil
-}
-
-func cfgKernelType(cfg *config.Config) string {
-	if cfg == nil {
-		return ""
-	}
-	return strings.ToLower(strings.TrimSpace(cfg.Kernel.Type))
 }
 
 func containsString(items []string, target string) bool {

@@ -31,10 +31,9 @@ func NewPanelControlPlane(panelCfg config.PanelConfig, wsCfg config.WSConfig, kc
 	}
 }
 
-func (p *PanelControlPlane) SupportsPolling() bool       { return true }
-func (p *PanelControlPlane) SupportsDiscovery() bool     { return true }
-func (p *PanelControlPlane) SupportsReporting() bool     { return true }
-func (p *PanelControlPlane) SupportsDeviceReports() bool { return true }
+func (p *PanelControlPlane) SupportsPolling() bool   { return true }
+func (p *PanelControlPlane) SupportsDiscovery() bool { return true }
+func (p *PanelControlPlane) SupportsReporting() bool { return true }
 
 func (p *PanelControlPlane) Initial(ctx context.Context, metricsFn func() map[string]interface{}, events chan<- Event, statuses chan<- StatusChange) (Bootstrap, error) {
 	hs, err := p.client.HandshakeContext(ctx)
@@ -72,29 +71,33 @@ func (p *PanelControlPlane) Initial(ctx context.Context, metricsFn func() map[st
 func (p *PanelControlPlane) ResetETags() { p.client.ResetETags() }
 
 func (p *PanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
-	configSnapshot, err := p.client.GetConfigContext(ctx)
+	return pollPanelSnapshot(ctx, p.client, p.kcfg, "poll", "poll config")
+}
+
+func pollPanelSnapshot(ctx context.Context, client *panel.Client, kcfg config.KernelConfig, scope, normalizeScope string) (Snapshot, error) {
+	configSnapshot, err := client.GetConfigContext(ctx)
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("poll config: %w", err)
+		return Snapshot{}, fmt.Errorf("%s config: %w", scope, err)
 	}
 	// 配置和用户必须作为完整快照交付；后续失败时清除两个 ETag，避免重试收到 304 而丢失数据。
 	committed := false
 	defer func() {
 		if !committed {
-			p.client.ResetETags()
+			client.ResetETags()
 		}
 	}()
-	users, err := p.client.GetUsersContext(ctx)
+	users, err := client.GetUsersContext(ctx)
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("poll users: %w", err)
+		return Snapshot{}, fmt.Errorf("%s users: %w", scope, err)
 	}
 	select {
 	case <-ctx.Done():
 		return Snapshot{}, ctx.Err()
 	default:
 	}
-	nodeSpec, err := model.NodeSpecFromPanelValidated(configSnapshot, p.kcfg)
+	nodeSpec, err := model.NodeSpecFromPanelValidated(configSnapshot, kcfg)
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("poll config normalize: %w", err)
+		return Snapshot{}, fmt.Errorf("%s normalize: %w", normalizeScope, err)
 	}
 	committed = true
 	return Snapshot{Config: nodeSpec, Users: model.UserSpecsFromPanel(users)}, nil

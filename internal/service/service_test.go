@@ -42,9 +42,7 @@ type fakeKernel struct {
 	deviceLimitFunc func(string) (int, bool)
 }
 
-func (f *fakeKernel) Name() string                      { return "fake" }
-func (f *fakeKernel) Protocols() []string               { return []string{"vless"} }
-func (f *fakeKernel) Capabilities() kernel.Capabilities { return kernel.Capabilities{} }
+func (f *fakeKernel) Protocols() []string { return []string{"vless"} }
 func (f *fakeKernel) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	_, _, _ = nodeConfig, users, tls
 	f.startCalls++
@@ -220,8 +218,7 @@ func TestApplyUserDeltaAddPreparesLimiterBeforeKernelUpdate(t *testing.T) {
 }
 
 func TestValidateNodeRuntimeRejectsUnsupportedDNSProvider(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
-	err := validateNodeRuntime(cfg, []string{"http"}, &model.NodeSpec{
+	err := validateNodeRuntime([]string{"http"}, &model.NodeSpec{
 		Protocol: "http",
 		CertConfig: &config.CertConfig{
 			CertMode:    "dns",
@@ -241,8 +238,7 @@ func TestValidateNodeRuntimeRejectsUnsupportedDNSProvider(t *testing.T) {
 }
 
 func TestValidateNodeRuntimeAllowsSelfManagedTLSBeforeFilesExist(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
-	err := validateNodeRuntime(cfg, []string{"anytls", "hysteria"}, &model.NodeSpec{
+	err := validateNodeRuntime([]string{"anytls", "hysteria"}, &model.NodeSpec{
 		Protocol: "anytls",
 		CertConfig: &config.CertConfig{
 			CertMode: "self",
@@ -255,8 +251,7 @@ func TestValidateNodeRuntimeAllowsSelfManagedTLSBeforeFilesExist(t *testing.T) {
 }
 
 func TestValidateNodeRuntimeAllowsSingboxRealityWithRequiredFields(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
-	err := validateNodeRuntime(cfg, []string{"vless"}, &model.NodeSpec{
+	err := validateNodeRuntime([]string{"vless"}, &model.NodeSpec{
 		Protocol: "vless",
 		TLS:      2,
 		TLSSettings: map[string]any{
@@ -270,8 +265,7 @@ func TestValidateNodeRuntimeAllowsSingboxRealityWithRequiredFields(t *testing.T)
 }
 
 func TestValidateNodeRuntimeRejectsRealityWithoutTLSSettings(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
-	err := validateNodeRuntime(cfg, []string{"vless"}, &model.NodeSpec{
+	err := validateNodeRuntime([]string{"vless"}, &model.NodeSpec{
 		Protocol: "vless",
 		TLS:      2,
 	}, kernel.TLSCert{CertPEM: []byte("CERT"), KeyPEM: []byte("KEY")})
@@ -284,8 +278,7 @@ func TestValidateNodeRuntimeRejectsRealityWithoutTLSSettings(t *testing.T) {
 }
 
 func TestValidateNodeRuntimeRejectsRealityWithoutPrivateKey(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
-	err := validateNodeRuntime(cfg, []string{"vless"}, &model.NodeSpec{
+	err := validateNodeRuntime([]string{"vless"}, &model.NodeSpec{
 		Protocol: "vless",
 		TLS:      2,
 		TLSSettings: map[string]any{
@@ -301,8 +294,7 @@ func TestValidateNodeRuntimeRejectsRealityWithoutPrivateKey(t *testing.T) {
 }
 
 func TestValidateNodeRuntimeRejectsRealityWithoutServerNameOrDest(t *testing.T) {
-	cfg := &config.Config{Kernel: config.KernelConfig{Type: "singbox"}}
-	err := validateNodeRuntime(cfg, []string{"vless"}, &model.NodeSpec{
+	err := validateNodeRuntime([]string{"vless"}, &model.NodeSpec{
 		Protocol: "vless",
 		TLS:      2,
 		TLSSettings: map[string]any{
@@ -500,7 +492,7 @@ func TestFlushTrafficBeforeReloadAndZeroUserStop(t *testing.T) {
 			exercise: func(t *testing.T, s *Service) {
 				s.lastConfig = &model.NodeSpec{Protocol: "vless", ServerPort: 443}
 				s.updateUserState([]model.UserSpec{{ID: 1, UUID: "u1"}})
-				if !s.applyChanges(context.Background(), true, false) {
+				if !s.applyChanges(context.Background(), true) {
 					t.Fatal("expected applyChanges to succeed")
 				}
 			},
@@ -511,7 +503,7 @@ func TestFlushTrafficBeforeReloadAndZeroUserStop(t *testing.T) {
 			exercise: func(t *testing.T, s *Service) {
 				s.lastConfig = &model.NodeSpec{Protocol: "vless", ServerPort: 443}
 				s.updateUserState([]model.UserSpec{})
-				if !s.applyChanges(context.Background(), true, false) {
+				if !s.applyChanges(context.Background(), true) {
 					t.Fatal("expected applyChanges zero-user stop to succeed")
 				}
 			},
@@ -843,7 +835,7 @@ type regressionSource struct {
 	resets int
 }
 
-func (s *regressionSource) ResetETags()         { s.resets++ }
+func (s *regressionSource) ResetETags()             { s.resets++ }
 func (s *regressionSource) SupportsDiscovery() bool { return true }
 
 type regressionKernel struct {

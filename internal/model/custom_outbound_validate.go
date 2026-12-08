@@ -6,25 +6,28 @@ import (
 	"strings"
 )
 
-func ValidateCustomOutbounds(outbounds []OutboundConfig) error {
-	return ValidateCustomOutboundsForKernel(outbounds, "", nil)
+var supportedOutboundProtocols = map[string]struct{}{
+	"vmess":       {},
+	"vless":       {},
+	"trojan":      {},
+	"shadowsocks": {},
+	"socks":       {},
+	"http":        {},
+	"wireguard":   {},
+	"tuic":        {},
+	"hysteria2":   {},
+	"anytls":      {},
+	"mieru":       {},
+	"direct":      {},
 }
 
-func ValidateCustomOutboundsForKernel(outbounds []OutboundConfig, kernelType string, additionalTags []string) error {
+func ValidateCustomOutbounds(outbounds []OutboundConfig) error {
+	return ValidateCustomOutboundsWithAdditionalTags(outbounds, nil)
+}
+
+func ValidateCustomOutboundsWithAdditionalTags(outbounds []OutboundConfig, additionalTags []string) error {
 	if len(outbounds) == 0 {
 		return nil
-	}
-
-	kernelType = strings.ToLower(strings.TrimSpace(kernelType))
-	allowedProtocols := map[string]struct{}{}
-	if kernelType != "" {
-		support, ok := OutboundSupportMatrix()[kernelType]
-		if !ok {
-			return fmt.Errorf("unsupported kernel type %q", kernelType)
-		}
-		for _, protocol := range support.Protocols {
-			allowedProtocols[strings.ToLower(protocol)] = struct{}{}
-		}
 	}
 
 	seen := make(map[string]struct{}, len(outbounds))
@@ -47,10 +50,8 @@ func ValidateCustomOutboundsForKernel(outbounds []OutboundConfig, kernelType str
 		if protocol == "" {
 			return fmt.Errorf("custom_outbounds[%d].protocol is required", i)
 		}
-		if kernelType != "" {
-			if _, ok := allowedProtocols[protocol]; !ok {
-				return fmt.Errorf("custom_outbounds[%d].protocol %q is not supported by kernel %q", i, outbound.Protocol, kernelType)
-			}
+		if _, ok := supportedOutboundProtocols[protocol]; !ok {
+			return fmt.Errorf("custom_outbounds[%d].protocol %q is not supported", i, outbound.Protocol)
 		}
 		if err := validateOutboundSettings(i, outbound.Settings); err != nil {
 			return err
@@ -63,22 +64,61 @@ func ValidateCustomOutboundsForKernel(outbounds []OutboundConfig, kernelType str
 		availableTags[tag] = struct{}{}
 	}
 
+	proxyNext := make(map[string]string, len(outbounds))
 	for i, outbound := range outbounds {
 		if outbound.ProxyTag == "" {
 			continue
 		}
+		tag := strings.TrimSpace(outbound.Tag)
 		proxyTag := strings.TrimSpace(outbound.ProxyTag)
 		if proxyTag == "" {
 			return fmt.Errorf("custom_outbounds[%d].proxy_tag must not be blank", i)
 		}
-		if proxyTag == strings.TrimSpace(outbound.Tag) {
+		if proxyTag == tag {
 			return fmt.Errorf("custom_outbounds[%d].proxy_tag must not reference itself", i)
 		}
 		if _, exists := availableTags[proxyTag]; !exists {
 			return fmt.Errorf("custom_outbounds[%d].proxy_tag references unknown outbound %q", i, outbound.ProxyTag)
 		}
+		proxyNext[tag] = proxyTag
+	}
+	if err := detectProxyTagCycles(outbounds, proxyNext); err != nil {
+		return err
 	}
 
+	return nil
+}
+
+func detectProxyTagCycles(outbounds []OutboundConfig, next map[string]string) error {
+	const (
+		unvisited = 0
+		visiting  = 1
+		visited   = 2
+	)
+	state := make(map[string]int, len(outbounds))
+	for i, outbound := range outbounds {
+		tag := strings.TrimSpace(outbound.Tag)
+		if state[tag] != unvisited {
+			continue
+		}
+		for cur := tag; cur != ""; cur = next[cur] {
+			done := false
+			switch state[cur] {
+			case visiting:
+				return fmt.Errorf("custom_outbounds[%d].proxy_tag introduces a cycle at %q", i, cur)
+			case visited:
+				done = true
+			default:
+				state[cur] = visiting
+			}
+			if done {
+				break
+			}
+		}
+		for cur := tag; cur != "" && state[cur] == visiting; cur = next[cur] {
+			state[cur] = visited
+		}
+	}
 	return nil
 }
 
@@ -121,12 +161,18 @@ func asPort(value any) (int, error) {
 	case int32:
 		return asPort(int(v))
 	case int64:
-		return asPort(int(v))
-	case float64:
-		if v != float64(int(v)) {
-			return 0, fmt.Errorf("must be an integer")
+		if v < 1 || v > 65535 {
+			return 0, fmt.Errorf("must be between 1 and 65535")
 		}
-		return asPort(int(v))
+		return int(v), nil
+	case float64:
+		if v < 1 || v > 65535 || v != float64(int(v)) {
+			if v != float64(int64(v)) {
+				return 0, fmt.Errorf("must be an integer")
+			}
+			return 0, fmt.Errorf("must be between 1 and 65535")
+		}
+		return int(v), nil
 	case string:
 		parsed, err := strconv.Atoi(strings.TrimSpace(v))
 		if err != nil {

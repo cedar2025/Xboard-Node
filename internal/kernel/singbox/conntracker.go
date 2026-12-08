@@ -19,13 +19,6 @@ import (
 	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
-// ipPool caches ipSnapshot maps to reduce allocations.
-var ipPool = sync.Pool{
-	New: func() interface{} {
-		return make(map[string]struct{}, 16)
-	},
-}
-
 // ─── Per-user statistics ────────────────────────────────────────────────────
 
 // userStats holds per-user traffic counters and alive IP tracking.
@@ -35,6 +28,7 @@ type userStats struct {
 	upload   atomic.Int64
 	download atomic.Int64
 	limiter  atomic.Pointer[rate.Limiter]
+	removed  atomic.Bool
 
 	mu        sync.RWMutex   // RWMutex for concurrent reads
 	ips       map[string]int // sourceIP → refcount (number of active conns from that IP)
@@ -60,42 +54,10 @@ func (u *userStats) removeConn(sourceIP string) {
 	u.mu.Unlock()
 }
 
-// distinctIPs returns the number of distinct IPs currently connected.
-func (u *userStats) distinctIPs() int {
-	u.mu.Lock()
-	n := len(u.ips)
-	u.mu.Unlock()
-	return n
-}
-
-// ipSnapshot returns a pooled copy of the current IP set.
-func (u *userStats) ipSnapshot() map[string]struct{} {
-	cp := ipPool.Get().(map[string]struct{})
-	for k := range cp {
-		delete(cp, k)
-	}
-	u.mu.Lock()
-	for ip := range u.ips {
-		cp[ip] = struct{}{}
-	}
-	u.mu.Unlock()
-	return cp
-}
-
-// releaseIPSnapshot returns the snapshot to pool.
-// Large maps are discarded to prevent memory bloat.
-func releaseIPSnapshot(m map[string]struct{}) {
-	// Discard large maps to prevent pool memory bloat
-	if len(m) > 64 {
-		return
-	}
-	ipPool.Put(m)
-}
-
 // aliveIPList returns the set of alive IPs as a boolean map (for reporting).
 func (u *userStats) aliveIPList() map[string]bool {
-	u.mu.Lock()
-	defer u.mu.Unlock()
+	u.mu.RLock()
+	defer u.mu.RUnlock()
 	if len(u.ips) == 0 {
 		return nil
 	}
@@ -104,6 +66,20 @@ func (u *userStats) aliveIPList() map[string]bool {
 		result[ip] = true
 	}
 	return result
+}
+
+func (u *userStats) snapshotAliveAndCount() (map[string]bool, int) {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	count := u.connCount
+	if len(u.ips) == 0 {
+		return nil, count
+	}
+	result := make(map[string]bool, len(u.ips))
+	for ip := range u.ips {
+		result[ip] = true
+	}
+	return result, count
 }
 
 // ─── ConnTracker ────────────────────────────────────────────────────────────
@@ -138,7 +114,8 @@ type ConnTracker struct {
 	speedLimitFunc atomic.Pointer[func(uuid string) *rate.Limiter]
 
 	// deviceLimitFunc resolves a user UUID to their device limit.
-	deviceLimitFunc atomic.Pointer[func(uuid string) (int, bool)]
+	deviceLimitFunc       atomic.Pointer[func(uuid string) (int, bool)]
+	deviceLimitRejectFunc atomic.Pointer[func()]
 
 	// Multi-node device state from panel
 	globalDevices    map[int]map[string]bool // userID → IP → exists
@@ -204,17 +181,42 @@ func (t *ConnTracker) SetDeviceLimitFunc(fn func(uuid string) (int, bool)) {
 	t.deviceLimitFunc.Store(&fn)
 }
 
+// SetDeviceLimitRejectFunc registers an optional callback invoked on connection rejection.
+func (t *ConnTracker) SetDeviceLimitRejectFunc(fn func()) {
+	if fn == nil {
+		t.deviceLimitRejectFunc.Store(nil)
+		return
+	}
+	t.deviceLimitRejectFunc.Store(&fn)
+}
+
+func (t *ConnTracker) recordDeviceReject() {
+	if fn := t.deviceLimitRejectFunc.Load(); fn != nil {
+		(*fn)()
+	}
+}
+
 // SetUserMap replaces the UUID→userID mapping and ensures per-user stats
 // structs exist for all users. Old users that are no longer present keep
-// their stats until their connections drain.
+// their stats until their connections drain and final traffic is collected.
 func (t *ConnTracker) SetUserMap(m map[string]int) {
 	t.usersMu.Lock()
 	t.uuidMap = m
 	idToUUID := make(map[string]string, len(m))
+	activeIDs := make(map[int]struct{}, len(m))
 	for uuid, uid := range m {
 		idToUUID[strconv.Itoa(uid)] = uuid
-		if _, ok := t.users[uid]; !ok {
-			t.users[uid] = &userStats{ips: make(map[string]int)}
+		activeIDs[uid] = struct{}{}
+		us, ok := t.users[uid]
+		if !ok {
+			us = &userStats{ips: make(map[string]int)}
+			t.users[uid] = us
+		}
+		us.removed.Store(false)
+	}
+	for uid, us := range t.users {
+		if _, ok := activeIDs[uid]; !ok {
+			us.removed.Store(true)
 		}
 	}
 	t.idToUUID = idToUUID
@@ -285,10 +287,12 @@ func (t *ConnTracker) RoutedConnection(
 		sourceIP: sourceIP,
 		limiter:  lim,
 		ctx:      ctx,
+		closeCh:  make(chan struct{}),
 	}
 
 	// Device limit gate-keeping + atomic registration + displaced IP eviction.
 	if !t.admitAndTrackConn(us, uuid, uid, sourceIP, connID, wrapped) {
+		t.recordDeviceReject()
 		nlog.Core().Info("singbox: device limit gate-keep, rejecting connection",
 			"user", uuid, "ip", sourceIP)
 		conn.Close()
@@ -317,10 +321,12 @@ func (t *ConnTracker) RoutedPacketConnection(
 		sourceIP:   sourceIP,
 		limiter:    lim,
 		ctx:        ctx,
+		closeCh:    make(chan struct{}),
 	}
 
 	// Device limit gate-keeping + atomic registration + displaced IP eviction.
 	if !t.admitAndTrackConn(us, uuid, uid, sourceIP, connID, wrapped) {
+		t.recordDeviceReject()
 		nlog.Core().Info("singbox: device limit gate-keep, rejecting UDP connection",
 			"user", uuid, "ip", sourceIP)
 		conn.Close()
@@ -531,6 +537,7 @@ func (t *ConnTracker) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[i
 	t.usersMu.RLock()
 	traffic = make(map[int][2]int64, len(t.users))
 	aliveIPs = make(map[int]map[string]bool, len(t.users))
+	var pruneIDs []int
 	for uid, us := range t.users {
 		up := us.upload.Load()
 		down := us.download.Load()
@@ -538,16 +545,31 @@ func (t *ConnTracker) GetUserTraffic() (traffic map[int][2]int64, aliveIPs map[i
 			traffic[uid] = [2]int64{up, down}
 		}
 
-		ips := us.aliveIPList()
+		ips, uc := us.snapshotAliveAndCount()
 		if ips != nil {
 			aliveIPs[uid] = ips
 		}
-
-		us.mu.Lock()
-		connCount += us.connCount
-		us.mu.Unlock()
+		connCount += uc
+		if uc == 0 && us.removed.Load() {
+			pruneIDs = append(pruneIDs, uid)
+		}
 	}
 	t.usersMu.RUnlock()
+
+	if len(pruneIDs) > 0 {
+		t.usersMu.Lock()
+		for _, uid := range pruneIDs {
+			if us, ok := t.users[uid]; ok && us.removed.Load() {
+				us.mu.RLock()
+				drained := us.connCount == 0
+				us.mu.RUnlock()
+				if drained {
+					delete(t.users, uid)
+				}
+			}
+		}
+		t.usersMu.Unlock()
+	}
 	return
 }
 
@@ -587,9 +609,9 @@ func (t *ConnTracker) ActiveCount() int {
 	t.usersMu.RLock()
 	total := 0
 	for _, us := range t.users {
-		us.mu.Lock()
+		us.mu.RLock()
 		total += us.connCount
-		us.mu.Unlock()
+		us.mu.RUnlock()
 	}
 	t.usersMu.RUnlock()
 	return total
@@ -607,7 +629,7 @@ func (t *ConnTracker) removeConnRef(connID string) {
 // waitRateLimit consumes n tokens from lim, chunking by lim.Burst() so that
 // transfers larger than the burst size never trigger rate.InfDuration from
 // ReserveN (which would stall the connection indefinitely).
-func waitRateLimit(ctx context.Context, lim *rate.Limiter, n int) error {
+func waitRateLimit(ctx context.Context, closeCh <-chan struct{}, lim *rate.Limiter, n int) error {
 	if lim == nil || n <= 0 {
 		return nil
 	}
@@ -634,6 +656,10 @@ func waitRateLimit(ctx context.Context, lim *rate.Limiter, n int) error {
 				timer := time.NewTimer(delay)
 				select {
 				case <-timer.C:
+				case <-closeCh:
+					timer.Stop()
+					resv.Cancel()
+					return net.ErrClosed
 				case <-ctx.Done():
 					timer.Stop()
 					resv.Cancel()
@@ -662,34 +688,11 @@ type RateLimitedWriter struct {
 // must NOT truncate b (which would violate io.Writer by returning n < len(b), nil).
 func (w *RateLimitedWriter) Write(b []byte) (int, error) {
 	if w.limiter != nil {
-		if err := waitRateLimit(w.ctx, w.limiter, len(b)); err != nil {
+		if err := waitRateLimit(w.ctx, nil, w.limiter, len(b)); err != nil {
 			return 0, err
 		}
 	}
 	return w.writer.Write(b)
-}
-
-// RateLimitedReadCloser wraps a Reader with non-blocking rate limiting.
-type RateLimitedReadCloser struct {
-	reader  io.Reader
-	limiter *rate.Limiter
-	ctx     context.Context
-}
-
-// Read implements io.Reader with rate limiting.
-func (r *RateLimitedReadCloser) Read(b []byte) (int, error) {
-	if r.limiter != nil {
-		if burst := r.limiter.Burst(); burst > 0 && len(b) > burst {
-			b = b[:burst]
-		}
-	}
-	n, err := r.reader.Read(b)
-	if n > 0 && r.limiter != nil {
-		if waitErr := waitRateLimit(r.ctx, r.limiter, n); waitErr != nil {
-			return n, waitErr
-		}
-	}
-	return n, err
 }
 
 type trackedConn struct {
@@ -701,6 +704,7 @@ type trackedConn struct {
 	sourceIP string
 	limiter  *rate.Limiter
 	ctx      context.Context
+	closeCh  chan struct{}
 	closed   atomic.Bool
 }
 
@@ -725,7 +729,7 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 			c.us.upload.Add(int64(n)) // 从入站读取 = 用户上传
 		}
 		if lim := c.currentLimiter(); lim != nil {
-			if waitErr := waitRateLimit(c.ctx, lim, n); waitErr != nil {
+			if waitErr := waitRateLimit(c.ctx, c.closeCh, lim, n); waitErr != nil {
 				return n, waitErr
 			}
 		}
@@ -736,7 +740,7 @@ func (c *trackedConn) Read(b []byte) (int, error) {
 func (c *trackedConn) Write(b []byte) (int, error) {
 	// Apply rate limiting before write (waitRateLimit chunks by Burst without truncating b).
 	if lim := c.currentLimiter(); lim != nil {
-		if err := waitRateLimit(c.ctx, lim, len(b)); err != nil {
+		if err := waitRateLimit(c.ctx, c.closeCh, lim, len(b)); err != nil {
 			return 0, err
 		}
 	}
@@ -750,6 +754,9 @@ func (c *trackedConn) Write(b []byte) (int, error) {
 
 func (c *trackedConn) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
+		if c.closeCh != nil {
+			close(c.closeCh)
+		}
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
 		}
@@ -765,7 +772,7 @@ func (c *trackedConn) makeCountFunc(counter *atomic.Int64) N.CountFunc {
 	return func(n int64) {
 		counter.Add(n)
 		if lim := c.currentLimiter(); lim != nil {
-			_ = waitRateLimit(c.ctx, lim, int(n))
+			_ = waitRateLimit(c.ctx, c.closeCh, lim, int(n))
 		}
 	}
 }
@@ -803,6 +810,7 @@ type trackedPacketConn struct {
 	sourceIP string
 	limiter  *rate.Limiter
 	ctx      context.Context
+	closeCh  chan struct{}
 	closed   atomic.Bool
 }
 
@@ -823,7 +831,7 @@ func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (singM.Socksaddr, err
 			c.us.upload.Add(n) // 从入站读取 = 用户上传
 		}
 		if lim := c.currentLimiter(); lim != nil {
-			if waitErr := waitRateLimit(c.ctx, lim, int(n)); waitErr != nil {
+			if waitErr := waitRateLimit(c.ctx, c.closeCh, lim, int(n)); waitErr != nil {
 				return dest, waitErr
 			}
 		}
@@ -836,7 +844,7 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 
 	// Apply rate limiting before write
 	if lim := c.currentLimiter(); lim != nil {
-		if err := waitRateLimit(c.ctx, lim, int(n)); err != nil {
+		if err := waitRateLimit(c.ctx, c.closeCh, lim, int(n)); err != nil {
 			return err
 		}
 	}
@@ -850,6 +858,9 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, dest singM.Socksaddr
 
 func (c *trackedPacketConn) Close() error {
 	if c.closed.CompareAndSwap(false, true) {
+		if c.closeCh != nil {
+			close(c.closeCh)
+		}
 		if c.us != nil {
 			c.us.removeConn(c.sourceIP)
 		}
@@ -862,7 +873,7 @@ func (c *trackedPacketConn) makeCountFunc(counter *atomic.Int64) N.CountFunc {
 	return func(n int64) {
 		counter.Add(n)
 		if lim := c.currentLimiter(); lim != nil {
-			_ = waitRateLimit(c.ctx, lim, int(n))
+			_ = waitRateLimit(c.ctx, c.closeCh, lim, int(n))
 		}
 	}
 }

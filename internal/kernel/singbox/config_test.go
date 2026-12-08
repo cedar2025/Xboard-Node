@@ -536,7 +536,7 @@ func TestDirectOutboundBindInterface(t *testing.T) {
 	nc := &model.NodeSpec{CustomOutbounds: []model.OutboundConfig{{
 		Tag: "wg-egress", Protocol: "direct", Settings: map[string]any{"bind_interface": "wg0"},
 	}}}
-	if err := model.ValidateCustomOutboundsForKernel(nc.CustomOutbounds, "singbox", nil); err != nil {
+	if err := model.ValidateCustomOutbounds(nc.CustomOutbounds); err != nil {
 		t.Fatalf("validate outbound: %v", err)
 	}
 	data, err := json.Marshal(buildConfig(config.KernelConfig{LogLevel: "warn"}, nc, nil, kernel.TLSCert{}))

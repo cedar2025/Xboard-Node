@@ -40,10 +40,9 @@ func NewMachinePanelControlPlane(
 	}
 }
 
-func (p *MachinePanelControlPlane) SupportsPolling() bool       { return true }
-func (p *MachinePanelControlPlane) SupportsDiscovery() bool     { return false }
-func (p *MachinePanelControlPlane) SupportsReporting() bool     { return true }
-func (p *MachinePanelControlPlane) SupportsDeviceReports() bool { return p.push != nil }
+func (p *MachinePanelControlPlane) SupportsPolling() bool   { return true }
+func (p *MachinePanelControlPlane) SupportsDiscovery() bool { return false }
+func (p *MachinePanelControlPlane) SupportsReporting() bool { return true }
 
 func (p *MachinePanelControlPlane) Initial(
 	ctx context.Context,
@@ -99,32 +98,7 @@ func (p *MachinePanelControlPlane) Initial(
 func (p *MachinePanelControlPlane) ResetETags() { p.client.ResetETags() }
 
 func (p *MachinePanelControlPlane) Poll(ctx context.Context) (Snapshot, error) {
-	configSnapshot, err := p.client.GetConfigContext(ctx)
-	if err != nil {
-		return Snapshot{}, fmt.Errorf("machine poll config: %w", err)
-	}
-	// 配置和用户必须作为完整快照交付；后续失败时清除两个 ETag，避免重试收到 304 而丢失数据。
-	committed := false
-	defer func() {
-		if !committed {
-			p.client.ResetETags()
-		}
-	}()
-	users, err := p.client.GetUsersContext(ctx)
-	if err != nil {
-		return Snapshot{}, fmt.Errorf("machine poll users: %w", err)
-	}
-	select {
-	case <-ctx.Done():
-		return Snapshot{}, ctx.Err()
-	default:
-	}
-	nodeSpec, err := model.NodeSpecFromPanelValidated(configSnapshot, p.kcfg)
-	if err != nil {
-		return Snapshot{}, fmt.Errorf("machine poll normalize: %w", err)
-	}
-	committed = true
-	return Snapshot{Config: nodeSpec, Users: model.UserSpecsFromPanel(users)}, nil
+	return pollPanelSnapshot(ctx, p.client, p.kcfg, "machine poll", "machine poll")
 }
 
 func (p *MachinePanelControlPlane) Discover(

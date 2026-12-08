@@ -53,7 +53,7 @@ func TestVLESSRealTraffic(t *testing.T) {
 		t.Fatal(err)
 	}
 	tlsCert := kernel.TLSCert{CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}), KeyPEM: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key})}
-	k := New(config.KernelConfig{Type: "sing-box"})
+	k := New(config.KernelConfig{})
 	if err := k.Start(&model.NodeSpec{Protocol: "vless", ListenIP: "127.0.0.1", ServerPort: port, TLS: 1, Network: "ws", NetworkSettings: map[string]any{"path": "/ws", "headers": map[string]any{"Host": "example.com"}}, CustomRouteRules: []model.CustomRouteRule{{Match: model.RouteMatch{IPCIDRs: []string{"127.0.0.1/32"}}, Action: model.RouteAction{Type: "direct"}}}}, []model.UserSpec{user}, tlsCert); err != nil {
 		t.Fatal(err)
 	}

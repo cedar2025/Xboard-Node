@@ -78,7 +78,6 @@ type Sink interface {
 	Report(payload ReportPayload) error
 	ReportDevices(push PushClient, devices map[int][]string)
 	SupportsReporting() bool
-	SupportsDeviceReports() bool
 }
 
 type ControlPlane interface {

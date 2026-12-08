@@ -97,10 +97,8 @@ type fileNodeConfig struct {
 }
 
 type fileKernelConfig struct {
-	Type         string           `yaml:"type"`
 	ConfigDir    string           `yaml:"config_dir"`
 	LogLevel     string           `yaml:"log_level,omitempty"`
-	GeoDataDir   string           `yaml:"geo_data_dir,omitempty"`
 	CustomConfig string           `yaml:"custom_config,omitempty"`
 	CustomRoute  []map[string]any `yaml:"custom_route,omitempty"`
 	CustomOut    []map[string]any `yaml:"custom_outbound,omitempty"`
@@ -225,8 +223,8 @@ func printUsage() {
   xbctl config health-port [--config PATH]
   xbctl service status|start|stop|restart|enable|disable|logs
   xbctl health
-  xbctl bind add-node --panel URL --token TOKEN --node-id ID [--node-type TYPE] [--kernel singbox|xray]
-  xbctl bind add-machine --panel URL --token TOKEN --machine-id ID [--kernel singbox|xray]
+  xbctl bind add-node --panel URL --token TOKEN --node-id ID [--node-type TYPE]
+  xbctl bind add-machine --panel URL --token TOKEN --machine-id ID
   xbctl bind remove <instance-id>
   xbctl bind remove-node --panel URL --node-id ID
   xbctl bind remove-machine --panel URL --machine-id ID
@@ -370,13 +368,13 @@ func runBindWith(args []string, root func(string) error, add func(string, []stri
 	case "add-machine":
 		return add("machine", rest)
 	case "remove-node":
-		panel, nodeID, err := parseRemoveNodeArgs(rest)
+		panel, nodeID, err := parseRemoveTargetArgs(rest, "--node-id", "-n", "usage: xbctl bind remove-node --panel URL --node-id ID")
 		if err != nil {
 			return err
 		}
 		return remove(panel, nodeID, 0, "")
 	case "remove-machine":
-		panel, machineID, err := parseRemoveMachineArgs(rest)
+		panel, machineID, err := parseRemoveTargetArgs(rest, "--machine-id", "", "usage: xbctl bind remove-machine --panel URL --machine-id ID")
 		if err != nil {
 			return err
 		}
@@ -407,7 +405,7 @@ func runBindAddWith(mode string, args []string, initConfig func([]string) error,
 		"--meta", defaultMetaPath,
 		"--install-root", defaultInstallRoot,
 	}
-	// Pass through remaining args (--panel, --token, --node-id, --machine-id, --kernel, etc.)
+	// Pass through remaining args (--panel, --token, --node-id, --machine-id, etc.)
 	initArgs = append(initArgs, args...)
 
 	if err := initConfig(initArgs); err != nil {
@@ -544,12 +542,16 @@ func runUpgradeWithDeps(args []string, deps upgradeDeps) error {
 	}
 
 	// Recreate /usr/bin/xbctl symlink
-	os.Remove(deps.symlinkPath)
-	os.Symlink(deps.cliPath, deps.symlinkPath)
+	_ = os.Remove(deps.symlinkPath)
+	if err := os.Symlink(deps.cliPath, deps.symlinkPath); err != nil {
+		fmt.Printf("Warning: create symlink %s failed: %v\n", deps.symlinkPath, err)
+	}
 
 	// Restart service
 	fmt.Println("Restarting service...")
-	deps.service("reload")
+	if err := deps.service("reload"); err != nil {
+		fmt.Printf("Warning: service reload failed: %v\n", err)
+	}
 	if err := deps.service("restart"); err != nil {
 		fmt.Println("Restart failed, rolling back...")
 		rollbackOK := true
@@ -565,7 +567,9 @@ func runUpgradeWithDeps(args []string, deps upgradeDeps) error {
 				rollbackOK = false
 			}
 		}
-		deps.service("reload")
+		if err := deps.service("reload"); err != nil {
+			fmt.Printf("Warning: rollback service reload failed: %v\n", err)
+		}
 		if e := deps.service("restart"); e != nil {
 			return fmt.Errorf("upgrade and rollback restart both failed: %w", e)
 		}
@@ -726,9 +730,17 @@ func downloadFile(url, dest string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = io.Copy(f, resp.Body)
-	return err
+	_, copyErr := io.Copy(f, resp.Body)
+	closeErr := f.Close()
+	if copyErr != nil {
+		os.Remove(dest)
+		return copyErr
+	}
+	if closeErr != nil {
+		os.Remove(dest)
+		return closeErr
+	}
+	return nil
 }
 
 func cleanupFiles(a, b string, err error) error {
@@ -773,9 +785,10 @@ func parseOutput(args []string) string {
 	return "text"
 }
 
-func parseRemoveNodeArgs(args []string) (string, int, error) {
+func parseRemoveTargetArgs(args []string, idFlag, shortIDFlag, usage string) (string, int, error) {
 	var panel string
-	var nodeID int
+	var targetID int
+	idName := strings.TrimPrefix(idFlag, "--")
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		val := ""
@@ -795,80 +808,31 @@ func parseRemoveNodeArgs(args []string) (string, int, error) {
 			i++
 			return args[i], nil
 		}
-		switch arg {
-		case "--panel", "-a", "--api":
+		switch {
+		case arg == "--panel" || arg == "-a" || arg == "--api":
 			v, err := nextVal(arg)
 			if err != nil {
 				return "", 0, err
 			}
 			panel = v
-		case "--node-id", "-n":
+		case arg == idFlag || (shortIDFlag != "" && arg == shortIDFlag):
 			v, err := nextVal(arg)
 			if err != nil {
 				return "", 0, err
 			}
 			var err2 error
-			nodeID, err2 = parsePositiveInt(v, "node-id")
+			targetID, err2 = parsePositiveInt(v, idName)
 			if err2 != nil {
 				return "", 0, err2
 			}
 		default:
-			return "", 0, fmt.Errorf("unknown remove-node arg: %s", args[i])
+			return "", 0, fmt.Errorf("unknown remove-%s arg: %s", idName, args[i])
 		}
 	}
-	if strings.TrimSpace(panel) == "" || nodeID <= 0 {
-		return "", 0, errors.New("usage: xbctl bind remove-node --panel URL --node-id ID")
+	if strings.TrimSpace(panel) == "" || targetID <= 0 {
+		return "", 0, errors.New(usage)
 	}
-	return strings.TrimSpace(panel), nodeID, nil
-}
-
-func parseRemoveMachineArgs(args []string) (string, int, error) {
-	var panel string
-	var machineID int
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		val := ""
-		hasInline := false
-		if eq := strings.IndexByte(arg, '='); eq >= 0 {
-			val = arg[eq+1:]
-			arg = arg[:eq]
-			hasInline = true
-		}
-		nextVal := func(name string) (string, error) {
-			if hasInline {
-				return val, nil
-			}
-			if i+1 >= len(args) {
-				return "", fmt.Errorf("missing value for %s", name)
-			}
-			i++
-			return args[i], nil
-		}
-		switch arg {
-		case "--panel", "-a", "--api":
-			v, err := nextVal(arg)
-			if err != nil {
-				return "", 0, err
-			}
-			panel = v
-		case "--machine-id":
-			v, err := nextVal(arg)
-			if err != nil {
-				return "", 0, err
-			}
-			var err2 error
-			machineID, err2 = parsePositiveInt(v, "machine-id")
-			if err2 != nil {
-				return "", 0, err2
-			}
-		default:
-			return "", 0, fmt.Errorf("unknown remove-machine arg: %s", args[i])
-		}
-	}
-	if strings.TrimSpace(panel) == "" || machineID <= 0 {
-		return "", 0, errors.New("usage: xbctl bind remove-machine --panel URL --machine-id ID")
-	}
-	return strings.TrimSpace(panel), machineID, nil
+	return strings.TrimSpace(panel), targetID, nil
 }
 
 func parsePositiveInt(raw string, field string) (int, error) {
@@ -913,6 +877,11 @@ func removeBindingAt(configPath, credentialsPath, metaPath string, svcFn func(st
 	kept := make([]config.Config, 0, len(instances))
 	removed := make([]config.Config, 0, 1)
 	for _, inst := range instances {
+		if inst.InstanceID == "" {
+			if autoID, idErr := inst.AutoInstanceID(); idErr == nil {
+				inst.InstanceID = autoID
+			}
+		}
 		if instanceID != "" {
 			// Match by instance ID
 			id, _ := inst.AutoInstanceID()
@@ -1071,7 +1040,7 @@ func hasCertConfig(c config.CertConfig) bool {
 }
 
 func hasKernelConfig(k config.KernelConfig) bool {
-	return k.Type != "" || k.LogLevel != "" || k.GeoDataDir != "" ||
+	return k.LogLevel != "" ||
 		k.CustomConfig != "" || len(k.CustomRoute) > 0 || len(k.CustomOutbound) > 0
 }
 
@@ -1092,9 +1061,7 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 	}
 	if hasKernelConfig(p.Kernel) {
 		out.Kernel = &fileKernelConfig{
-			Type:         p.Kernel.Type,
 			LogLevel:     p.Kernel.LogLevel,
-			GeoDataDir:   p.Kernel.GeoDataDir,
 			CustomConfig: p.Kernel.CustomConfig,
 			CustomRoute:  p.Kernel.CustomRoute,
 			CustomOut:    p.Kernel.CustomOutbound,
@@ -1131,10 +1098,8 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 				NodeType: inst.Panel.NodeType,
 			},
 			Kernel: fileKernelConfig{
-				Type:         inst.Kernel.Type,
 				ConfigDir:    inst.Kernel.ConfigDir,
 				LogLevel:     inst.Kernel.LogLevel,
-				GeoDataDir:   inst.Kernel.GeoDataDir,
 				CustomConfig: inst.Kernel.CustomConfig,
 				CustomRoute:  inst.Kernel.CustomRoute,
 				CustomOut:    inst.Kernel.CustomOutbound,
@@ -1186,7 +1151,34 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
-	return os.WriteFile(path, data, 0o600)
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".config-*.yml.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return fmt.Errorf("chmod temp config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp config: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("replace config: %w", err)
+	}
+	cleanupTmp = false
+	return nil
 }
 
 func pruneCredentialKeys(path string, removed []config.Config, remaining []config.Config) error {
@@ -1268,17 +1260,17 @@ func collectInstanceRows() ([]instanceRow, error) {
 	return collectInstanceRowsWith(collectRowsFromMeta, collectRowsFromConfig)
 }
 
-// collectInstanceRowsWith 优先使用元数据，并在其不可用时回退到配置。
-func collectInstanceRowsWith(meta, config func() ([]instanceRow, error)) ([]instanceRow, error) {
-	rows, err := meta()
+// collectInstanceRowsWith 优先从配置读取实例列表，失败或为空时回退到元数据。
+func collectInstanceRowsWith(meta, cfg func() ([]instanceRow, error)) ([]instanceRow, error) {
+	rows, err := cfg()
 	if err == nil && len(rows) > 0 {
 		return rows, nil
 	}
-	return config()
+	return meta()
 }
 
 func collectRowsFromMeta() ([]instanceRow, error) {
-	return collectRowsFromMetaAt(defaultMetaPath, systemctlState, healthStatus)
+	return collectRowsFromMetaAt(defaultMetaPath, systemctlState, instanceAwareHealth)
 }
 
 // collectRowsFromMetaAt 从指定元数据路径收集实例状态，并通过回调隔离服务探测。
@@ -1305,7 +1297,7 @@ func collectRowsFromMetaAt(path string, serviceProbe, healthProbe func() string)
 }
 
 func collectRowsFromConfig() ([]instanceRow, error) {
-	return collectRowsFromConfigAt(defaultConfigPath, systemctlState, healthStatus)
+	return collectRowsFromConfigAt(defaultConfigPath, systemctlState, instanceAwareHealth)
 }
 
 // collectRowsFromConfigAt 从指定配置路径收集实例状态，并通过回调隔离服务探测。
@@ -1384,10 +1376,6 @@ func systemctlStateWith(backendFunc func() (string, error), run func(string, ...
 		return "unknown"
 	}
 	return state
-}
-
-func healthStatus() string {
-	return instanceAwareHealth()
 }
 
 func instanceAwareHealth() string {
@@ -1480,8 +1468,7 @@ func runConfig(args []string) error {
 }
 
 // runConfigInit generates/merges an instance into config.yml, writes
-// credentials.env and install-meta.json. It replaces the Python PY_INST,
-// PY_CFG, PY_ENV, and PY_META heredoc blocks in install.sh.
+// credentials.env and install-meta.json.
 //
 // Output (stdout, one per line):
 //
@@ -1499,8 +1486,6 @@ func runConfigInit(args []string) error {
 		nodeID         int
 		nodeType       string
 		machineID      int
-		kernelType     string
-		kernelSet      bool
 		healthPort     int
 		healthPortSet  bool
 		gomemlimit     string
@@ -1598,13 +1583,6 @@ func runConfigInit(args []string) error {
 				return fmt.Errorf("invalid --machine-id: %w", err)
 			}
 			machineID = v
-		case "--kernel":
-			v, err := nextVal()
-			if err != nil {
-				return err
-			}
-			kernelType = v
-			kernelSet = true
 		case "--health-port":
 			raw, err := nextVal()
 			if err != nil {
@@ -1680,19 +1658,10 @@ func runConfigInit(args []string) error {
 		return errors.New("--machine-id is required for machine mode")
 	}
 
-	kt := strings.ToLower(strings.TrimSpace(kernelType))
-	switch kt {
-	case "xray", "xray-core":
-		kernelType = "xray"
-	default:
-		kernelType = "singbox"
-	}
-
 	// Build the new instance.
 	inst := config.Config{
 		Panel: config.PanelConfig{URL: panelURL},
 		Kernel: config.KernelConfig{
-			Type:     kernelType,
 			LogLevel: "warn",
 		},
 		Log:        config.LogConfig{Level: "info", Output: "stdout"},
@@ -1785,17 +1754,27 @@ func runConfigInit(args []string) error {
 		if !healthPortSet && inst.HealthPort == 0 && root.Config.HealthPort > 0 {
 			inst.HealthPort = root.Config.HealthPort
 		}
-		if !kernelSet && root.Config.Kernel.Type != "" {
-			inst.Kernel.Type = root.Config.Kernel.Type
-		}
 	}
 
-	// Merge: replace if same ID exists, otherwise append.
+	// Merge: replace if same ID exists, preserving non-CLI instance overrides.
 	replaced := false
 	for i, existing := range instances {
 		if existing.InstanceID == instanceID {
-			if i > 0 {
+			if i == 0 && !healthPortSet {
+				inst.HealthPort = existing.HealthPort
+			} else if i > 0 {
 				inst.HealthPort = 0
+			}
+			// Preserve per-instance tuning/cert/kernel overrides across re-binds.
+			inst.Node = existing.Node
+			inst.WS = existing.WS
+			inst.Runtime = existing.Runtime
+			inst.Cert = existing.Cert
+			inst.Standalone = existing.Standalone
+			inst.Nodes = existing.Nodes
+			inst.Kernel = existing.Kernel
+			if inst.Kernel.LogLevel == "" {
+				inst.Kernel.LogLevel = "warn"
 			}
 			instances[i] = inst
 			replaced = true

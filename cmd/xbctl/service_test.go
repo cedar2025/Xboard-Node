@@ -187,7 +187,6 @@ func TestInstallShParseArgsInlineEquals(t *testing.T) {
 usage() { :; }
 ` + parseArgsFn + `
 ACTION="install"
-KERNEL_TYPE="singbox"
 HEALTH_PORT=65530
 RELEASE_VERSION="latest"
 VERSION_SET=0
@@ -196,9 +195,8 @@ BINARY_EXPLICIT=0
 CLI_BINARY_SOURCE=""
 CLI_EXPLICIT=0
 BINARIES_ONLY=0
-parse_args --kernel=xray --health-port=8080 --version=v3.0.0 --binary=/tmp/node --xbctl-binary=/tmp/xbctl --binaries-only
+parse_args --health-port=8080 --version=v3.0.0 --binary=/tmp/node --xbctl-binary=/tmp/xbctl --binaries-only
 [ "$ACTION" = "install" ] || exit 1
-[ "$KERNEL_TYPE" = "xray" ] || exit 2
 [ "$HEALTH_PORT" = "8080" ] || exit 3
 [ "$RELEASE_VERSION" = "v3.0.0" ] || exit 4
 [ "$VERSION_SET" -eq 1 ] || exit 5
@@ -209,8 +207,7 @@ parse_args --kernel=xray --health-port=8080 --version=v3.0.0 --binary=/tmp/node 
 [ "$BINARIES_ONLY" -eq 1 ] || exit 10
 
 ACTION="install"
-parse_args --kernel=sing-box --health-port=0
-[ "$KERNEL_TYPE" = "singbox" ] || exit 11
+parse_args --health-port=0
 [ "$HEALTH_PORT" = "0" ] || exit 12
 `
 	command := exec.Command(bash, "-s")
@@ -245,10 +242,9 @@ func TestInstallShParseArgsValidation(t *testing.T) {
 	parseArgsFn := extractBashFunc(t, text, "parse_args")
 
 	badCases := [][]string{
-		{"--kernel"},
 		{"--health-port"},
 		{"--health-port", "-1"},
-		{"--kernel", "invalid"},
+		{"--kernel", "singbox"},
 		{"--version"},
 		{"--binary"},
 		{"--xbctl-binary"},
@@ -270,7 +266,6 @@ func TestInstallShParseArgsValidation(t *testing.T) {
 log_error() { printf 'LOG_ERROR: %s\n' "$1" >&2; }
 usage() { :; }
 ACTION="install"
-KERNEL_TYPE="singbox"
 HEALTH_PORT=65530
 ` + parseArgsFn + "\nparse_args \"$@\"\n"
 			cmdArgs := append([]string{"-s", "--"}, args...)
@@ -369,7 +364,6 @@ mkdir -p "$root_dir/bin"
 
 reset_state() {
 	ACTION="install"
-	KERNEL_TYPE="singbox"
 	HEALTH_PORT=65530
 	RELEASE_VERSION="latest"
 	VERSION_SET=0
@@ -431,9 +425,9 @@ MOCK_BACKEND="openrc"
 STAGE_LOG=""
 SVC_CMDS=""
 reset_state
-main --kernel xray --health-port 0
+main --health-port 0
 [ -z "$STAGE_LOG" ] || { echo "expected no binary stage when binaries exist, got $STAGE_LOG"; exit 11; }
-grep -q "type: xray" "$CONFIG_FILE" || { echo "xray kernel not written"; exit 12; }
+grep -q "log_level: warn" "$CONFIG_FILE" || { echo "kernel log_level not written"; exit 12; }
 grep -q "health_port: 0" "$CONFIG_FILE" || { echo "health_port 0 not written"; exit 13; }
 [ -x "$OPENRC_SERVICE_PATH" ] || { echo "openrc script missing or not executable"; exit 14; }
 grep -q "supervisor=supervise-daemon" "$OPENRC_SERVICE_PATH" || { echo "missing supervise-daemon"; exit 15; }
@@ -678,18 +672,18 @@ func TestPanelFlagAcceptedAndPanelURLRejected(t *testing.T) {
 		t.Fatal("expected runConfigInit to reject --panel-url")
 	}
 
-	if gotPanel, gotID, err := parseRemoveNodeArgs([]string{"--panel", "https://panel.example.com", "--node-id", "1"}); err != nil || gotPanel != "https://panel.example.com" || gotID != 1 {
-		t.Fatalf("parseRemoveNodeArgs(--panel) = (%q, %d, %v)", gotPanel, gotID, err)
+	if gotPanel, gotID, err := parseRemoveTargetArgs([]string{"--panel", "https://panel.example.com", "--node-id", "1"}, "--node-id", "-n", "usage: xbctl bind remove-node --panel URL --node-id ID"); err != nil || gotPanel != "https://panel.example.com" || gotID != 1 {
+		t.Fatalf("parseRemoveTargetArgs(node, --panel) = (%q, %d, %v)", gotPanel, gotID, err)
 	}
-	if _, _, err := parseRemoveNodeArgs([]string{"--panel-url", "https://panel.example.com", "--node-id", "1"}); err == nil {
-		t.Fatal("expected parseRemoveNodeArgs to reject --panel-url")
+	if _, _, err := parseRemoveTargetArgs([]string{"--panel-url", "https://panel.example.com", "--node-id", "1"}, "--node-id", "-n", "usage: xbctl bind remove-node --panel URL --node-id ID"); err == nil {
+		t.Fatal("expected parseRemoveTargetArgs(node) to reject --panel-url")
 	}
 
-	if gotPanel, gotID, err := parseRemoveMachineArgs([]string{"--panel", "https://panel.example.com", "--machine-id", "2"}); err != nil || gotPanel != "https://panel.example.com" || gotID != 2 {
-		t.Fatalf("parseRemoveMachineArgs(--panel) = (%q, %d, %v)", gotPanel, gotID, err)
+	if gotPanel, gotID, err := parseRemoveTargetArgs([]string{"--panel", "https://panel.example.com", "--machine-id", "2"}, "--machine-id", "", "usage: xbctl bind remove-machine --panel URL --machine-id ID"); err != nil || gotPanel != "https://panel.example.com" || gotID != 2 {
+		t.Fatalf("parseRemoveTargetArgs(machine, --panel) = (%q, %d, %v)", gotPanel, gotID, err)
 	}
-	if _, _, err := parseRemoveMachineArgs([]string{"--panel-url", "https://panel.example.com", "--machine-id", "2"}); err == nil {
-		t.Fatal("expected parseRemoveMachineArgs to reject --panel-url")
+	if _, _, err := parseRemoveTargetArgs([]string{"--panel-url", "https://panel.example.com", "--machine-id", "2"}, "--machine-id", "", "usage: xbctl bind remove-machine --panel URL --machine-id ID"); err == nil {
+		t.Fatal("expected parseRemoveTargetArgs(machine) to reject --panel-url")
 	}
 }
 
@@ -699,7 +693,7 @@ func TestConfigInitInheritsInitializedDefaults(t *testing.T) {
 	credPath := filepath.Join(dir, "credentials.env")
 	metaPath := filepath.Join(dir, "install-meta.json")
 
-	if err := os.WriteFile(cfgPath, []byte("log:\n  level: info\n  output: stdout\nkernel:\n  type: xray\n  log_level: warn\nhealth_port: 65530\n"), 0o600); err != nil {
+	if err := os.WriteFile(cfgPath, []byte("log:\n  level: info\n  output: stdout\nkernel:\n  log_level: warn\nhealth_port: 65530\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(credPath, nil, 0o600); err != nil {
@@ -724,7 +718,7 @@ func TestConfigInitInheritsInitializedDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadWritableRootConfig: %v", err)
 	}
-	if len(root.Instances) != 1 || root.Instances[0].HealthPort != 65530 || root.Instances[0].Kernel.Type != "xray" {
+	if len(root.Instances) != 1 || root.Instances[0].HealthPort != 65530 || root.Instances[0].Kernel.LogLevel != "warn" {
 		t.Fatalf("unexpected bound instance: %+v", root.Instances)
 	}
 }

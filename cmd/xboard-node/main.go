@@ -28,37 +28,27 @@ var (
 )
 
 func main() {
-	mainWithDeps(os.Exit, runWithReload)
-}
-
-// mainWithDeps 分发命令行参数，并通过注入的回调保留入口退出和重载行为。
-func mainWithDeps(exit func(int), run func(context.Context, *config.RootConfig, string, func(context.Context, *config.Config) error, func(int))) {
-	mainWithNormalize(exit, run, (*config.RootConfig).NormalizeInstances)
-}
-
-// mainWithNormalize 隔离入口配置归一化，便于验证失败路径。
-func mainWithNormalize(exit func(int), run func(context.Context, *config.RootConfig, string, func(context.Context, *config.Config) error, func(int)), normalize func(*config.RootConfig) ([]*config.Config, error)) {
 	configPath := flag.String("c", "config.yml", "config file path")
 	showVersion := flag.Bool("v", false, "show version")
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Printf("xboard-node %s (built %s)\n", version, buildTime)
-		exit(0)
+		os.Exit(0)
 		return
 	}
 
 	rootCfg, err := config.LoadRoot(*configPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
-		exit(1)
+		os.Exit(1)
 		return
 	}
 
-	instances, err := normalize(rootCfg)
+	instances, err := rootCfg.NormalizeInstances()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "failed to normalize config: %v\n", err)
-		exit(1)
+		os.Exit(1)
 		return
 	}
 	config.InitLogger(instances[0].Log)
@@ -66,34 +56,16 @@ func mainWithNormalize(exit func(int), run func(context.Context, *config.RootCon
 	// Apply runtime memory tuning before anything else allocates.
 	applyRuntimeConfig(instances[0].Runtime)
 
-	run(context.Background(), rootCfg, *configPath, func(ctx context.Context, cfg *config.Config) error {
+	runWithReloadContext(context.Background(), rootCfg, *configPath, func(ctx context.Context, cfg *config.Config) error {
 		return service.New(cfg).Run(ctx)
-	}, exit)
-}
-
-// runWithReload 将进程生命周期及其依赖交给可取消的重载实现。
-func runWithReload(ctx context.Context, initialRoot *config.RootConfig, configPath string, runNode func(context.Context, *config.Config) error, exit func(int)) {
-	runWithReloadContext(ctx, initialRoot, configPath, runNode, exit)
+	}, os.Exit)
 }
 
 // runWithReloadContext 运行可取消的重载生命周期；退出回调用于保持进程入口的退出行为。
 func runWithReloadContext(parent context.Context, initialRoot *config.RootConfig, configPath string, runNode func(context.Context, *config.Config) error, exit func(int)) {
-	runWithReloadDeps(parent, initialRoot, configPath, runNode, func(ctx context.Context, cfg *config.Config) error {
+	runWithReloadInjected(parent, initialRoot, configPath, runNode, func(ctx context.Context, cfg *config.Config) error {
 		return machine.New(cfg).Run(ctx)
-	}, exit)
-}
-
-// machineRunner 运行单个机器实例，并在上下文取消时结束其生命周期。
-type machineRunner func(context.Context, *config.Config) error
-
-// runWithReloadDeps 允许隔离 machine 运行器，同时保留生产环境的生命周期行为。
-func runWithReloadDeps(parent context.Context, initialRoot *config.RootConfig, configPath string, runNode func(context.Context, *config.Config) error, runMachine machineRunner, exit func(int)) {
-	runWithReloadCandidates(parent, initialRoot, configPath, runNode, runMachine, exit, nil)
-}
-
-// runWithReloadCandidates 允许测试注入重载候选，空通道时使用生产配置监听器。
-func runWithReloadCandidates(parent context.Context, initialRoot *config.RootConfig, configPath string, runNode, runMachine func(context.Context, *config.Config) error, exit func(int), candidates <-chan *config.RootConfig) {
-	runWithReloadInjected(parent, initialRoot, configPath, runNode, runMachine, exit, candidates, net.Listen, (*config.RootConfig).NormalizeInstances)
+	}, exit, nil, net.Listen, (*config.RootConfig).NormalizeInstances)
 }
 
 // runWithReloadInjected 注入监听器及归一化函数，以隔离生命周期异常路径。
@@ -338,11 +310,21 @@ func handleShutdownSignals(ctx context.Context, cancel context.CancelFunc, signa
 // GOGC) — the env vars take precedence because Go's runtime reads them before
 // we can call these functions, but we set them here for completeness and so
 // the values are logged.
+var (
+	runtimeAppliedGoGC     bool
+	runtimeAppliedMemLimit bool
+)
+
 func applyRuntimeConfig(rt config.RuntimeConfig) {
-	// GOGC
+	// GOGC (0 = unset; negative values are invalid and ignored)
 	if rt.GoGCPercent > 0 {
 		prev := debug.SetGCPercent(rt.GoGCPercent)
+		runtimeAppliedGoGC = true
 		nlog.Core().Info("runtime: GOGC set", "gogc", rt.GoGCPercent, "prev", prev)
+	} else if rt.GoGCPercent == 0 && runtimeAppliedGoGC && os.Getenv("GOGC") == "" {
+		prev := debug.SetGCPercent(100)
+		runtimeAppliedGoGC = false
+		nlog.Core().Info("runtime: GOGC reset to default", "gogc", 100, "prev", prev)
 	}
 
 	// GOMEMLIMIT — parse human-readable size string (e.g. "30MiB")
@@ -352,12 +334,17 @@ func applyRuntimeConfig(rt config.RuntimeConfig) {
 			nlog.Core().Warn("runtime: invalid gomemlimit, ignoring", "value", rt.GoMemLimit, "error", err)
 		} else {
 			prev := debug.SetMemoryLimit(limit)
+			runtimeAppliedMemLimit = true
 			nlog.Core().Info("runtime: GOMEMLIMIT set",
 				"limit", rt.GoMemLimit,
 				"bytes", limit,
 				"prev_bytes", prev,
 			)
 		}
+	} else if runtimeAppliedMemLimit && os.Getenv("GOMEMLIMIT") == "" {
+		prev := debug.SetMemoryLimit(math.MaxInt64)
+		runtimeAppliedMemLimit = false
+		nlog.Core().Info("runtime: GOMEMLIMIT reset to default", "prev_bytes", prev)
 	}
 }
 

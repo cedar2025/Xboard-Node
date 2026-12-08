@@ -71,8 +71,8 @@ type MachineNode struct {
 
 // MachineNodesResponse is the response from GET /api/v2/server/machine/nodes.
 type MachineNodesResponse struct {
-	Nodes      []MachineNode      `json:"nodes"`
-	BaseConfig MachineBaseConfig  `json:"base_config"`
+	Nodes      []MachineNode     `json:"nodes"`
+	BaseConfig MachineBaseConfig `json:"base_config"`
 }
 
 // MachineBaseConfig holds polling intervals for machine mode.
@@ -94,7 +94,6 @@ type NodeConfig struct {
 	Routes          []RouteRule            `json:"routes"`
 
 	// Kernel settings (Xboard extension)
-	KernelType       string            `json:"kernel_type,omitempty"`      // "singbox" or "xray"
 	KernelLogLevel   string            `json:"kernel_log_level,omitempty"` // "info", "warn", etc.
 	CustomOutbounds  []OutboundConfig  `json:"custom_outbounds,omitempty"`
 	CustomRoutes     []map[string]any  `json:"custom_routes,omitempty"`
@@ -145,22 +144,6 @@ type NodeConfig struct {
 	AcceptProxyProtocol bool `json:"accept_proxy_protocol,omitempty"`
 }
 
-// GetProxyProtocol returns true if AcceptProxyProtocol is set either at node level
-// or in networkSettings (for panel compatibility).
-func (nc *NodeConfig) GetProxyProtocol() bool {
-	if nc.AcceptProxyProtocol {
-		return true
-	}
-	if nc.NetworkSettings != nil {
-		if v, ok := nc.NetworkSettings["acceptProxyProtocol"]; ok {
-			if b, ok := v.(bool); ok {
-				return b
-			}
-		}
-	}
-	return false
-}
-
 type MultiplexConfig struct {
 	Enabled        bool          `json:"enabled"`
 	Protocol       string        `json:"protocol"`
@@ -184,7 +167,7 @@ type CertConfig struct {
 	CertMode    string            `json:"cert_mode"`    // none, dns, http, self, file, content
 	Domain      string            `json:"domain"`       // Certificate domain
 	Email       string            `json:"email"`        // ACME email
-	DNSProvider string            `json:"dns_provider"` // dns mode: cloudflare, alidns, etc.
+	DNSProvider string            `json:"dns_provider"` // dns mode: cloudflare
 	DNSEnv      map[string]string `json:"dns_env"`      // Provider-specific API keys/tokens
 	HTTPPort    int               `json:"http_port"`    // ACME HTTP-01 local port (default 80)
 	CertFile    string            `json:"cert_file"`    // file mode: path to cert file

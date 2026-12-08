@@ -88,36 +88,9 @@ func TestStartNodeAfterShutdownOrCancel(t *testing.T) {
 	}
 }
 
-func TestOnWSEventUsesPerNodeSwitchedKernel(t *testing.T) {
-	o := New(&config.Config{
-		Machine: &config.MachineConfig{MachineID: 1, Token: "tok"},
-		Kernel:  config.KernelConfig{Type: "singbox"},
-	})
-	mb := controlplane.NewNodeMailbox()
-	mb.MarkReady()
-	o.mailboxes[5] = mb
-	o.nodeKernels[5] = config.KernelConfig{Type: "xray"}
-
-	o.onWSEvent(panel.WSEvent{
-		Type:   panel.WSEventSyncConfig,
-		NodeID: 5,
-		Config: &panel.NodeConfig{
-			Protocol:   "vless",
-			ServerPort: 443,
-			Network:    "xhttp",
-		},
-	})
-
-	state := mb.DrainIfReady()
-	if !state.HasConfig || state.Config == nil || state.Config.Network != "xhttp" {
-		t.Fatalf("expected xhttp config to be delivered using per-node xray kernel, got %+v", state)
-	}
-}
-
 func TestOnWSEventBroadcastsGlobalSyncDevices(t *testing.T) {
 	o := New(&config.Config{
 		Machine: &config.MachineConfig{MachineID: 1, Token: "tok"},
-		Kernel:  config.KernelConfig{Type: "xray"},
 	})
 	mb1 := controlplane.NewNodeMailbox()
 	mb2 := controlplane.NewNodeMailbox()
@@ -207,28 +180,18 @@ func TestStartNodeCancelledDuringGetConfig(t *testing.T) {
 	o := New(&config.Config{
 		Panel:   config.PanelConfig{URL: ts.URL},
 		Machine: &config.MachineConfig{MachineID: 1, Token: "tok"},
-		Kernel:  config.KernelConfig{Type: "singbox"},
 	})
 
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		o.startNode(ctx, panel.MachineNode{ID: 7, Type: "vless"})
-		close(done)
-	}()
+	o.startNode(ctx, panel.MachineNode{ID: 7, Type: "vless"})
 
 	select {
 	case <-reqStarted:
 	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for GetConfig request")
+		t.Fatal("timed out waiting for node HTTP request")
 	}
 	cancel()
-
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("startNode did not abort GetConfig on ctx cancel")
-	}
+	o.stopAll()
 
 	o.mu.Lock()
 	_, exists := o.nodes[7]

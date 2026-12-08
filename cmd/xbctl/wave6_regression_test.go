@@ -81,7 +81,7 @@ func TestRemoveBindingMultiNode(t *testing.T) {
 	}
 }
 
-func TestConfigInit_TrimsInputsAndNormalizesKernel(t *testing.T) {
+func TestConfigInit_TrimsInputs(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.yml")
 	credsPath := filepath.Join(dir, "credentials.env")
@@ -92,7 +92,6 @@ func TestConfigInit_TrimsInputsAndNormalizesKernel(t *testing.T) {
 		"--panel", "  https://panel.example.com/  ",
 		"--token", "  supersecret  ",
 		"--node-id", "123",
-		"--kernel", "sing-box",
 		"--output", cfgPath,
 		"--credentials-out", credsPath,
 		"--meta", metaPath,
@@ -113,9 +112,6 @@ func TestConfigInit_TrimsInputsAndNormalizesKernel(t *testing.T) {
 	inst := root.Instances[0]
 	if inst.Panel.URL != "https://panel.example.com/" {
 		t.Errorf("panel.url not trimmed: %q", inst.Panel.URL)
-	}
-	if inst.Kernel.Type != "singbox" {
-		t.Errorf("kernel.type not normalized to singbox: %q", inst.Kernel.Type)
 	}
 
 	// Verify credentials file doesn't have leading/trailing spaces around token

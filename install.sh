@@ -21,7 +21,6 @@ INIT_BACKEND=""
 DEFAULT_DOWNLOAD_BASE="https://github.com/coder6380/Xboard-Node/releases"
 
 ACTION="install"
-KERNEL_TYPE="singbox"
 HEALTH_PORT=65530
 RELEASE_VERSION="latest"
 VERSION_SET=0
@@ -57,7 +56,6 @@ usage() {
     sudo bash install.sh [OPTIONS]
 
   OPTIONS:
-    --kernel, -k         Default kernel for initial config: singbox (default) or xray
     --health-port        Default health port for initial config (default: 65530, 0 to disable)
     --version            Release version or latest (forces binary download)
     --binary             Local xboard-node binary path (forces install)
@@ -91,8 +89,6 @@ parse_args() {
                 fi
                 ACTION="$1"; action_set=1; shift
                 ;;
-            --kernel=*|-k=*)  KERNEL_TYPE="${1#*=}"; shift ;;
-            --kernel|-k)      require_val $# "$1"; KERNEL_TYPE="$2"; shift 2 ;;
             --health-port=*)  HEALTH_PORT="${1#*=}"; shift ;;
             --health-port)    require_val $# "$1"; HEALTH_PORT="$2"; shift 2 ;;
             --version=*)      RELEASE_VERSION="${1#*=}"; VERSION_SET=1; shift ;;
@@ -116,12 +112,6 @@ parse_args() {
         fi
         usage; exit 1
     fi
-
-    case "$KERNEL_TYPE" in
-        singbox|SingBox|SINGBOX|sing-box|Sing-Box) KERNEL_TYPE="singbox" ;;
-        xray|Xray|XRAY|xray-core|Xray-Core)        KERNEL_TYPE="xray" ;;
-        *) log_error "Kernel must be singbox or xray"; exit 1 ;;
-    esac
 
     [[ "$HEALTH_PORT" =~ ^[0-9]+$ ]] || { log_error "health-port must be a non-negative integer"; exit 1; }
 }
@@ -179,11 +169,13 @@ select_binary_source() {
         [ -f "$explicit" ] || { log_error "Binary source not found: $explicit"; exit 1; }
         echo "$explicit"; return
     fi
-    if [ -f "./${name}" ]; then
-        echo "./${name}"; return
-    fi
-    if [ -f "./${name}-linux-${ARCH}" ]; then
-        echo "./${name}-linux-${ARCH}"; return
+    if [ "$VERSION_SET" -eq 0 ]; then
+        if [ -f "./${name}" ]; then
+            echo "./${name}"; return
+        fi
+        if [ -f "./${name}-linux-${ARCH}" ]; then
+            echo "./${name}-linux-${ARCH}"; return
+        fi
     fi
     echo ""
 }
@@ -226,8 +218,8 @@ init_config_files() {
     mkdir -p "$INSTALL_ROOT" && chmod 700 "$INSTALL_ROOT"
 
     if [ "$had_config" -eq 0 ]; then
-        printf 'log:\n  level: info\n  output: stdout\nkernel:\n  type: %s\n  log_level: warn\nhealth_port: %s\n' \
-            "$KERNEL_TYPE" "$HEALTH_PORT" > "$TMP_DIR/config.yml"
+        printf 'log:\n  level: info\n  output: stdout\nkernel:\n  log_level: warn\nhealth_port: %s\n' \
+            "$HEALTH_PORT" > "$TMP_DIR/config.yml"
         install -m 600 "$TMP_DIR/config.yml" "$CONFIG_FILE"
         log_info "Config initialized: ${CONFIG_FILE}"
     fi
@@ -330,6 +322,7 @@ perform_install() {
 
     TMP_DIR=$(mktemp -d)
     if [ "$install_node" -eq 1 ]; then
+        mkdir -p "$(dirname "$BINARY_PATH")"
         stage_artifact "xboard-node" "$BINARY_SOURCE" "-v"
         install -m 755 "$TMP_DIR/xboard-node" "${BINARY_PATH}.new" && mv -f "${BINARY_PATH}.new" "$BINARY_PATH"
         log_info "Binary installed: ${BINARY_PATH}"
@@ -338,6 +331,7 @@ perform_install() {
     fi
 
     if [ "$install_cli" -eq 1 ]; then
+        mkdir -p "$(dirname "$CLI_PATH")"
         stage_artifact "xbctl" "$CLI_BINARY_SOURCE" "version"
         install -m 755 "$TMP_DIR/xbctl" "${CLI_PATH}.new" && mv -f "${CLI_PATH}.new" "$CLI_PATH"
         ln -sf "$CLI_PATH" /usr/bin/xbctl 2>/dev/null || true

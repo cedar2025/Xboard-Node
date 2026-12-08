@@ -73,6 +73,11 @@ func (l *Limiter) SnapshotMetrics() LimiterMetrics {
 	}
 }
 
+// RecordDeviceLimitEvent increments the device limit rejection counter.
+func (l *Limiter) RecordDeviceLimitEvent() {
+	l.deviceLimitEvents.Add(1)
+}
+
 // GetDeviceLimitByUUID returns the device limit for a user identified by UUID.
 // Returns (limit, true) if a device limit is set, (0, false) otherwise.
 // This is designed to be passed as a function reference to kernel.SetDeviceLimitFunc.

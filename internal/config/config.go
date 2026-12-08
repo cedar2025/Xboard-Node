@@ -34,12 +34,12 @@ type Config struct {
 	HealthPort int `yaml:"health_port"`
 	// Nodes enables multi-node mode. When set, Panel.NodeID is ignored and
 	// one service instance is started per entry. All entries share the same
-	// panel URL/token, kernel type, log settings and runtime tuning.
+	// panel URL/token, kernel settings, log settings and runtime tuning.
 	Nodes []NodeEntry `yaml:"nodes,omitempty"`
 
 	// Machine enables machine mode: a single process manages all nodes
 	// bound to this machine on the panel. Nodes are discovered dynamically
-	// via GET /api/v2/server/machine/nodes. When set, Panel.NodeID, Nodes
+	// via POST /api/v2/server/machine/nodes. When set, Panel.NodeID, Nodes
 	// and Panel.Token are ignored; the machine token is used instead.
 	Machine *MachineConfig `yaml:"machine,omitempty"`
 }
@@ -66,7 +66,6 @@ type NodeEntry struct {
 // per-node. Only non-zero fields replace the global value.
 type KernelOverride struct {
 	ConfigDir    string `yaml:"config_dir,omitempty"`
-	GeoDataDir   string `yaml:"geo_data_dir,omitempty"`
 	LogLevel     string `yaml:"log_level,omitempty"`
 	CustomConfig string `yaml:"custom_config,omitempty"`
 }
@@ -118,19 +117,11 @@ type WSConfig struct {
 }
 
 type KernelConfig struct {
-	Type      string `yaml:"type"` // "singbox" or "xray"
 	ConfigDir string `yaml:"config_dir"`
 	LogLevel  string `yaml:"log_level"`
 
-	// GeoDataDir is the directory that contains GeoIP/GeoSite database files.
-	// For sing-box: geoip.db and geosite.db (geoip2-format).
-	// For xray:     geoip.dat and geosite.dat.
-	// Defaults to config_dir when empty. You only need to set this if your
-	// geo database files live somewhere other than config_dir.
-	GeoDataDir string `yaml:"geo_data_dir"`
-
 	// CustomOutbound adds outbound entries to the generated kernel config.
-	// Each item is a raw kernel-native outbound object (sing-box or xray format).
+	// Each item is a raw sing-box outbound object.
 	CustomOutbound []map[string]any `yaml:"custom_outbound"`
 
 	// CustomRoute adds route rules to the generated kernel config.
@@ -166,7 +157,7 @@ type CertConfig struct {
 	CertMode string `yaml:"cert_mode"`
 
 	// DNSProvider specifies the DNS provider for DNS-01 challenge.
-	// Supported: "cloudflare", "alidns"
+	// Supported: "cloudflare" (alias: "cf")
 	DNSProvider string `yaml:"dns_provider"`
 
 	// DNSEnv passes credentials to the DNS provider as key=value pairs.
@@ -355,7 +346,7 @@ func (rc *RootConfig) NormalizeInstances() ([]*Config, error) {
 
 // Load reads configuration from a YAML file, then applies environment variable
 // overrides. If the config file does not exist, a config is built entirely from
-// environment variables (useful for Docker deployment with -e flags).
+// environment variables.
 func Load(path string) (*Config, error) {
 	cfg := &Config{}
 
@@ -405,9 +396,6 @@ func (c *Config) applyEnvOverrides() {
 	}
 	if v := envFirst("nodeType", "NODE_TYPE"); v != "" {
 		c.Panel.NodeType = v
-	}
-	if v := envFirst("kernel", "KERNEL_TYPE"); v != "" {
-		c.Kernel.Type = v
 	}
 	if v := envFirst("certFile", "CERT_FILE"); v != "" {
 		c.Cert.CertFile = v
@@ -497,14 +485,8 @@ func (c *Config) inheritFrom(parent *Config) {
 		c.Runtime.GoMemLimit = parent.Runtime.GoMemLimit
 	}
 	// Kernel (NOT config_dir — each instance needs unique dir)
-	if c.Kernel.Type == "" {
-		c.Kernel.Type = parent.Kernel.Type
-	}
 	if c.Kernel.LogLevel == "" {
 		c.Kernel.LogLevel = parent.Kernel.LogLevel
-	}
-	if c.Kernel.GeoDataDir == "" {
-		c.Kernel.GeoDataDir = parent.Kernel.GeoDataDir
 	}
 	if c.Kernel.CustomConfig == "" {
 		c.Kernel.CustomConfig = parent.Kernel.CustomConfig
@@ -559,17 +541,8 @@ func (c *Config) inheritFrom(parent *Config) {
 }
 
 func (c *Config) setDefaultsFrom(baseDir string) {
-	switch strings.ToLower(strings.TrimSpace(c.Kernel.Type)) {
-	case "singbox", "sing-box", "":
-		c.Kernel.Type = "singbox"
-	case "xray", "xray-core":
-		c.Kernel.Type = "xray"
-	}
 	if c.Kernel.ConfigDir == "" {
 		c.Kernel.ConfigDir = baseDir
-	}
-	if c.Kernel.GeoDataDir == "" {
-		c.Kernel.GeoDataDir = c.Kernel.ConfigDir
 	}
 	if c.Kernel.LogLevel == "" {
 		c.Kernel.LogLevel = "warn"
@@ -703,7 +676,10 @@ func (c *Config) validate() error {
 		if err := c.validateStandalone(); err != nil {
 			return err
 		}
-	} else if c.IsMachineMode() {
+	} else if c.Machine != nil {
+		if c.Machine.MachineID <= 0 {
+			return fmt.Errorf("machine.machine_id must be positive")
+		}
 		if c.Panel.URL == "" {
 			return fmt.Errorf("panel.url is required")
 		}
@@ -729,14 +705,6 @@ func (c *Config) validate() error {
 				return fmt.Errorf("nodes[%d].node_id must be positive", i)
 			}
 		}
-	}
-	switch strings.ToLower(strings.TrimSpace(c.Kernel.Type)) {
-	case "singbox", "sing-box":
-		c.Kernel.Type = "singbox"
-	case "xray", "xray-core":
-		c.Kernel.Type = "xray"
-	default:
-		return fmt.Errorf("kernel.type must be 'singbox' or 'xray', got '%s'", c.Kernel.Type)
 	}
 	if c.Cert.AutoTLS && c.Cert.Domain == "" {
 		return fmt.Errorf("cert.domain is required when cert.auto_tls is enabled")
@@ -782,7 +750,7 @@ func (c *Config) ExpandNodes() []*Config {
 
 	result := make([]*Config, 0, len(c.Nodes))
 	for _, entry := range c.Nodes {
-		nodeCfg := *c // shallow copy — safe because slices/maps are not mutated
+		nodeCfg := *c
 		nodeCfg.Nodes = nil
 		nodeCfg.Panel.NodeID = entry.NodeID
 		nodeCfg.Panel.NodeType = entry.NodeType
@@ -790,22 +758,12 @@ func (c *Config) ExpandNodes() []*Config {
 		// Always isolate per-node config_dir unless explicitly overridden by entry.Kernel.ConfigDir.
 		if entry.Kernel != nil && entry.Kernel.ConfigDir != "" {
 			nodeCfg.Kernel.ConfigDir = entry.Kernel.ConfigDir
-			if nodeCfg.Kernel.GeoDataDir == c.Kernel.ConfigDir {
-				nodeCfg.Kernel.GeoDataDir = entry.Kernel.ConfigDir
-			}
 		} else {
 			nodeCfg.Kernel.ConfigDir = filepath.Join(c.Kernel.ConfigDir, fmt.Sprintf("node-%d", entry.NodeID))
-			if nodeCfg.Kernel.GeoDataDir == c.Kernel.ConfigDir {
-				// Share the geo data dir with the base dir to avoid re-downloading.
-				nodeCfg.Kernel.GeoDataDir = c.Kernel.GeoDataDir
-			}
 		}
 
 		// Per-node kernel field overrides
 		if entry.Kernel != nil {
-			if entry.Kernel.GeoDataDir != "" {
-				nodeCfg.Kernel.GeoDataDir = entry.Kernel.GeoDataDir
-			}
 			if entry.Kernel.LogLevel != "" {
 				nodeCfg.Kernel.LogLevel = entry.Kernel.LogLevel
 			}
@@ -814,12 +772,13 @@ func (c *Config) ExpandNodes() []*Config {
 			}
 		}
 
+		if c.Cert.DNSEnv != nil {
+			nodeCfg.Cert.DNSEnv = cloneStringMap(c.Cert.DNSEnv)
+		}
 		// Per-node cert overrides: merge non-zero fields over inherited Cert
 		// and isolate per-node CertDir unless explicitly specified.
 		if entry.Cert != nil {
 			mergeCertOverride(&nodeCfg.Cert, entry.Cert)
-		} else if c.Cert.DNSEnv != nil {
-			nodeCfg.Cert.DNSEnv = cloneStringMap(c.Cert.DNSEnv)
 		}
 		if len(c.Kernel.CustomOutbound) > 0 {
 			nodeCfg.Kernel.CustomOutbound = cloneSliceOfMaps(c.Kernel.CustomOutbound)
@@ -890,9 +849,6 @@ func (c *Config) ExpandMachineNode(nodeID int, nodeType string) *Config {
 	nodeCfg.Panel.MachineID = c.Machine.MachineID
 
 	nodeCfg.Kernel.ConfigDir = filepath.Join(c.Kernel.ConfigDir, fmt.Sprintf("node-%d", nodeID))
-	if nodeCfg.Kernel.GeoDataDir == c.Kernel.ConfigDir {
-		nodeCfg.Kernel.GeoDataDir = c.Kernel.GeoDataDir
-	}
 	if c.Cert.DNSEnv != nil {
 		nodeCfg.Cert.DNSEnv = cloneStringMap(c.Cert.DNSEnv)
 	}
@@ -1006,6 +962,7 @@ func ValidateStartupLayout(instances []*Config) error {
 			healthPorts[instance.HealthPort] = owner
 		}
 		if dir := strings.TrimSpace(instance.Kernel.ConfigDir); dir != "" {
+			dir = filepath.Clean(dir)
 			if other, ok := configDirs[dir]; ok && other != owner {
 				return fmt.Errorf("kernel config_dir %q is shared by %s and %s", dir, other, owner)
 			}
@@ -1022,6 +979,16 @@ func ValidateStartupLayout(instances []*Config) error {
 			continue
 		}
 		for _, node := range instance.ExpandNodes() {
+			nodeOwner := fmt.Sprintf("%s node %d", owner, node.Panel.NodeID)
+			if len(instance.Nodes) > 0 {
+				if dir := strings.TrimSpace(node.Kernel.ConfigDir); dir != "" {
+					dir = filepath.Clean(dir)
+					if other, ok := configDirs[dir]; ok && other != nodeOwner {
+						return fmt.Errorf("kernel config_dir %q is shared by %s and %s", dir, other, nodeOwner)
+					}
+					configDirs[dir] = nodeOwner
+				}
+			}
 			binding := fmt.Sprintf("%s/%d", strings.TrimSpace(node.Panel.URL), node.Panel.NodeID)
 			if other, ok := nodeBindings[binding]; ok {
 				return fmt.Errorf("node binding %s is declared by both %s and %s", binding, other, owner)

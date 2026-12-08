@@ -25,20 +25,7 @@
 
 ## Supported Protocols
 
-| Protocol | Xray | Sing-box |
-|----------|------|----------|
-| vmess | ✅ | ✅ |
-| vless | ✅ | ✅ |
-| trojan | ✅ | ✅ |
-| shadowsocks | ✅ | ✅ |
-| socks | ✅ | ✅ |
-| http | ✅ | ✅ |
-| wireguard | ✅ | ✅ |
-| tuic | ❌ | ✅ |
-| hysteria2 | ❌ | ✅ |
-| anytls | ❌ | ✅ |
-| naive | ❌ | ✅ |
-| mieru | ❌ | ✅ |
+`vmess`, `vless`, `trojan`, `shadowsocks`, `socks`, `http`, `wireguard`, `tuic`, `hysteria2`, `anytls`, `naive`, `mieru`, `direct`
 
 ## Core Fields
 
@@ -51,5 +38,5 @@
 
 ## Best Practices
 
-- **Prefer** `custom_outbounds`: panel-managed, cross-kernel compatible
-- **Use** `kernel.custom_outbound` only: when native fields are needed
+- **Prefer** `custom_outbounds`: panel-managed and schema-validated
+- **Use** `kernel.custom_outbound` only: when native sing-box fields are needed

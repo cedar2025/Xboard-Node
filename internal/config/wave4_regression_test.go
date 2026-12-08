@@ -8,7 +8,7 @@ import (
 func TestExpandNodesIsolatesConfigDirAndCertDirAndMergesCert(t *testing.T) {
 	base := &Config{
 		Panel:  PanelConfig{URL: "https://panel.example.com", Token: "tok"},
-		Kernel: KernelConfig{Type: "singbox", ConfigDir: "/etc/xboard-node"},
+		Kernel: KernelConfig{ConfigDir: "/etc/xboard-node"},
 		Cert: CertConfig{
 			CertMode:    "dns",
 			Email:       "ops@example.com",
@@ -61,8 +61,7 @@ func TestValidateRejectsNegativeIntervals(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &Config{
-				Panel:  PanelConfig{URL: "https://p.example.com", Token: "t", NodeID: 1},
-				Kernel: KernelConfig{Type: "singbox"},
+				Panel: PanelConfig{URL: "https://p.example.com", Token: "t", NodeID: 1},
 			}
 			c.setDefaultsFrom("/tmp")
 			tc.mutate(c)
@@ -75,7 +74,7 @@ func TestValidateRejectsNegativeIntervals(t *testing.T) {
 
 func TestMultipleStandaloneInstancesUniqueIDsAndLayout(t *testing.T) {
 	a := &Config{
-		Kernel: KernelConfig{Type: "singbox", ConfigDir: "/tmp/s1"},
+		Kernel: KernelConfig{ConfigDir: "/tmp/s1"},
 		Standalone: &StandaloneConfig{
 			Enabled: true,
 			Node:    StandaloneNodeConfig{Protocol: "vless", ServerPort: 8443},
@@ -83,7 +82,7 @@ func TestMultipleStandaloneInstancesUniqueIDsAndLayout(t *testing.T) {
 		},
 	}
 	b := &Config{
-		Kernel: KernelConfig{Type: "singbox", ConfigDir: "/tmp/s2"},
+		Kernel: KernelConfig{ConfigDir: "/tmp/s2"},
 		Standalone: &StandaloneConfig{
 			Enabled: true,
 			Node:    StandaloneNodeConfig{Protocol: "trojan", ServerPort: 9443},

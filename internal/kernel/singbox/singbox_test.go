@@ -19,15 +19,8 @@ import (
 	"golang.org/x/time/rate"
 )
 
-func TestSingBoxCapabilities(t *testing.T) {
-	s := New(config.KernelConfig{Type: "sing-box"})
-	caps := s.Capabilities()
-	if !caps.PerUserSpeedLimit || !caps.DeviceLimit || !caps.AliveIPTracking || !caps.ForceCloseUser {
-		t.Fatalf("unexpected sing-box capabilities: %+v", caps)
-	}
-	if caps.BuiltInTrafficStats || caps.ForceCloseConnection {
-		t.Fatalf("unexpected sing-box capabilities: %+v", caps)
-	}
+func TestSingBoxProtocols(t *testing.T) {
+	s := New(config.KernelConfig{})
 	protocols := s.Protocols()
 	found := false
 	for _, protocol := range protocols {
@@ -229,7 +222,7 @@ func freeTCPPort(t *testing.T) int {
 }
 
 func TestSingBox_RejectsEmptyUsersAndStopsOnEmptyMutation(t *testing.T) {
-	s := New(config.KernelConfig{Type: "sing-box"})
+	s := New(config.KernelConfig{})
 	nc := &model.NodeSpec{Protocol: "socks", ListenIP: "127.0.0.1", ServerPort: freeTCPPort(t)}
 	if err := s.Start(nc, nil, kernel.TLSCert{}); err == nil {
 		t.Fatal("expected Start with empty users to fail")
@@ -270,7 +263,7 @@ func TestSingBox_RejectsEmptyUsersAndStopsOnEmptyMutation(t *testing.T) {
 }
 
 func TestSingBox_AddUsersRejectsChangedUUID(t *testing.T) {
-	s := New(config.KernelConfig{Type: "sing-box"})
+	s := New(config.KernelConfig{})
 	nc := &model.NodeSpec{Protocol: "socks", ListenIP: "127.0.0.1", ServerPort: freeTCPPort(t)}
 	users := []model.UserSpec{{ID: 1, UUID: "11111111-1111-1111-1111-111111111111"}}
 	if err := s.Start(nc, users, kernel.TLSCert{}); err != nil {
@@ -302,7 +295,7 @@ func TestSingBox_StartCreatesCacheFileParentDir(t *testing.T) {
 }
 
 func TestSingBox_AddAndRemoveUsersUpdatesConnTrackerUserMap(t *testing.T) {
-	s := New(config.KernelConfig{Type: "sing-box"})
+	s := New(config.KernelConfig{})
 	nc := &model.NodeSpec{Protocol: "socks", ListenIP: "127.0.0.1", ServerPort: freeTCPPort(t)}
 	u1 := model.UserSpec{ID: 1, UUID: "11111111-1111-1111-1111-111111111111"}
 	u2 := model.UserSpec{ID: 2, UUID: "22222222-2222-2222-2222-222222222222"}

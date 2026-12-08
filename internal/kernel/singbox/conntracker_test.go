@@ -319,3 +319,31 @@ func TestConnTracker_EvictsDisplacedLocalHigherIP(t *testing.T) {
 	_ = w2.Close()
 	_ = w3.Close()
 }
+
+func TestConnTracker_RejectCallbackAndPrunesRemovedUsers(t *testing.T) {
+	tracker := NewConnTracker(0)
+	var rejected int
+	tracker.SetDeviceLimitRejectFunc(func() { rejected++ })
+	tracker.SetUserMap(map[string]int{"uuid-1": 1})
+	tracker.SetDeviceLimitFunc(func(string) (int, bool) { return 1, true })
+
+	c1 := &testConn{}
+	w1 := tracker.RoutedConnection(context.Background(), c1, testInboundContext("uuid-1", "1.1.1.1"), nil, nil)
+	c2 := &testConn{}
+	w2 := tracker.RoutedConnection(context.Background(), c2, testInboundContext("uuid-1", "2.2.2.2"), nil, nil)
+	if rejected != 1 || !c2.closed {
+		t.Fatalf("expected reject callback=1 and second conn closed, got rejected=%d closed=%v", rejected, c2.closed)
+	}
+	_ = w2
+
+	// Close first conn, remove user from map, and verify one GetUserTraffic collects final data then prunes user.
+	_ = w1.Close()
+	tracker.SetUserMap(map[string]int{})
+	tracker.GetUserTraffic()
+	tracker.usersMu.RLock()
+	remaining := len(tracker.users)
+	tracker.usersMu.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("expected removed drained user to be pruned from tracker.users, got %d entries", remaining)
+	}
+}

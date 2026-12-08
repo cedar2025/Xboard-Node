@@ -25,9 +25,9 @@ import (
 	"time"
 
 	"github.com/caddyserver/certmagic"
+	"github.com/libdns/cloudflare"
 	"golang.org/x/net/idna"
 
-	"github.com/cedar2025/xboard-node/internal/cert/dnsproviders"
 	"github.com/cedar2025/xboard-node/internal/config"
 	"github.com/cedar2025/xboard-node/internal/kernel"
 	"github.com/cedar2025/xboard-node/internal/nlog"
@@ -471,14 +471,6 @@ func resolveModeFor(cfg config.CertConfig) string {
 		return "file"
 	}
 	return "none"
-}
-
-// resolveMode returns the effective cert mode, handling backward compat for auto_tls.
-func (m *Manager) resolveMode() string {
-	m.mu.Lock()
-	cfg := m.cfg
-	m.mu.Unlock()
-	return resolveModeFor(cfg)
 }
 
 func (m *Manager) HasCert() bool {
@@ -936,11 +928,14 @@ func buildDNSSolver(cfg config.CertConfig) (*certmagic.DNS01Solver, error) {
 	return &certmagic.DNS01Solver{DNSManager: certmagic.DNSManager{DNSProvider: provider}}, nil
 }
 
-func (m *Manager) newDNSProvider() (certmagic.DNSProvider, error) {
-	m.mu.Lock()
-	cfg := m.cfg
-	m.mu.Unlock()
-	return newDNSProviderFor(cfg)
+// SupportsDNSProvider reports whether the DNS provider name is supported for ACME DNS-01.
+func SupportsDNSProvider(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "cloudflare", "cf":
+		return true
+	default:
+		return false
+	}
 }
 
 func newDNSProviderFor(cfg config.CertConfig) (certmagic.DNSProvider, error) {
@@ -948,16 +943,15 @@ func newDNSProviderFor(cfg config.CertConfig) (certmagic.DNSProvider, error) {
 	if name == "" {
 		return nil, fmt.Errorf("dns_provider is required for cert_mode=dns")
 	}
-	env := cfg.DNSEnv
-	if env == nil {
-		env = map[string]string{}
+	if !SupportsDNSProvider(name) {
+		return nil, fmt.Errorf("unsupported dns_provider: %q (supported: cloudflare)", name)
 	}
-	p, ok := dnsproviders.Get(name)
-	if !ok {
-		return nil, fmt.Errorf("unsupported dns_provider: %q (supported: %s)",
-			name, strings.Join(dnsproviders.CanonicalNames(), ", "))
+	for _, k := range []string{"CLOUDFLARE_DNS_API_TOKEN", "CF_API_TOKEN", "CLOUDFLARE_API_TOKEN"} {
+		if token := strings.TrimSpace(cfg.DNSEnv[k]); token != "" {
+			return &cloudflare.Provider{APIToken: token}, nil
+		}
 	}
-	return p.Build(env)
+	return nil, fmt.Errorf("dns provider \"cloudflare\" requires one of CLOUDFLARE_DNS_API_TOKEN, CF_API_TOKEN, CLOUDFLARE_API_TOKEN in dns_env")
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────

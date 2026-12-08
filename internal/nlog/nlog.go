@@ -32,7 +32,6 @@ type NodeLog struct {
 // Global logger state
 var (
 	mu          sync.RWMutex
-	defaultNode string
 	nodeLoggers = make(map[string]*NodeLog)
 
 	logMu     sync.Mutex
@@ -76,13 +75,6 @@ func formatMsg(msg string, args []any) string {
 		}
 	}
 	return b.String()
-}
-
-// SetDefault sets the default node prefix for core-level logs.
-func SetDefault(prefix string) {
-	mu.Lock()
-	defaultNode = prefix
-	mu.Unlock()
 }
 
 // ForNode returns a NodeLog for the given protocol and port.
@@ -287,21 +279,6 @@ func (s *StartupSummary) Print() {
 }
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
-
-// ConfigUpdated logs a config update event.
-func ConfigUpdated(nl *NodeLog, users int) {
-	nl.Info(fmt.Sprintf("config updated, %d users", users))
-}
-
-// HotReload logs a hot-reload event (no restart).
-func HotReload(nl *NodeLog, what string) {
-	nl.Debug(fmt.Sprintf("hot-reload: %s", what))
-}
-
-// FullRestart logs a full kernel restart.
-func FullRestart(nl *NodeLog, reason string) {
-	nl.Info(fmt.Sprintf("kernel restart: %s", reason))
-}
 
 // ReportPushed logs a report push event.
 func ReportPushed(users, online int) {

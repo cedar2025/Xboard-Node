@@ -118,9 +118,19 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 		if sk, ok := oc.Settings["secret_key"]; ok {
 			m["private_key"] = sk
 		}
-		if peers, ok := oc.Settings["peers"].([]any); ok {
+		if rawPeers, ok := oc.Settings["peers"]; ok {
+			var peerList []any
+			switch typed := rawPeers.(type) {
+			case []any:
+				peerList = typed
+			case []map[string]any:
+				peerList = make([]any, len(typed))
+				for i, item := range typed {
+					peerList[i] = item
+				}
+			}
 			var wgPeers []M
-			for _, p := range peers {
+			for _, p := range peerList {
 				if peerMap, ok := p.(map[string]any); ok {
 					newPeer := M{}
 					for k, v := range peerMap {
@@ -128,9 +138,12 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 							if ep, ok := v.(string); ok {
 								host, portStr, err := net.SplitHostPort(ep)
 								if err == nil {
-									newPeer["address"] = host
-									port, _ := strconv.Atoi(portStr)
-									newPeer["port"] = port
+									if port, pErr := strconv.Atoi(portStr); pErr == nil && port >= 1 && port <= 65535 {
+										newPeer["address"] = host
+										newPeer["port"] = port
+									} else {
+										newPeer["address"] = ep
+									}
 								} else {
 									newPeer["address"] = ep
 								}
@@ -142,7 +155,9 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 					wgPeers = append(wgPeers, newPeer)
 				}
 			}
-			m["peers"] = wgPeers
+			if wgPeers != nil {
+				m["peers"] = wgPeers
+			}
 		}
 
 		// Copy any other top-level settings not handled above
@@ -155,7 +170,7 @@ func outboundConfigToSingbox(oc model.OutboundConfig) M {
 		for k, v := range oc.Settings {
 			m[k] = v
 		}
-		if protocol := strings.ToLower(strings.TrimSpace(oc.Protocol)); protocol == "socks" || protocol == "shadowsocks" {
+		if proto == "socks" || proto == "shadowsocks" {
 			flattenOutboundServers(m)
 		}
 	}
@@ -200,12 +215,23 @@ func flattenOutboundServers(m M) {
 			target = "server_port"
 		case "server", "server_port", "method", "password", "plugin", "plugin_opts", "network", "version", "username":
 		case "users":
-			users, ok := value.([]any)
-			if !ok || len(users) != 1 {
-				return
-			}
-			user, ok := users[0].(map[string]any)
-			if !ok {
+			var user map[string]any
+			switch typed := value.(type) {
+			case []any:
+				if len(typed) != 1 {
+					return
+				}
+				u, ok := typed[0].(map[string]any)
+				if !ok {
+					return
+				}
+				user = u
+			case []map[string]any:
+				if len(typed) != 1 {
+					return
+				}
+				user = typed[0]
+			default:
 				return
 			}
 			for userKey, userValue := range user {
@@ -416,10 +442,6 @@ func compilePanelRouteRule(pr model.RouteRule, addRuleSet func(kind, code string
 	return compiled
 }
 
-func compileCustomRouteRule(rule model.CustomRouteRule) []M {
-	return compileCustomRouteRuleWithRuleSets(rule, nil)
-}
-
 func compileCustomRouteRuleWithRuleSets(rule model.CustomRouteRule, addRuleSet func(kind, code string) string) []M {
 	if rule.Disabled {
 		return nil
@@ -497,8 +519,8 @@ func compileCustomRouteRuleWithRuleSets(rule model.CustomRouteRule, addRuleSet f
 		sourceCIDRs = append(sourceCIDRs, v)
 	}
 
-	ports, portRanges := splitPorts(rule.Match.Ports)
-	sourcePorts, sourcePortRanges := splitPorts(rule.Match.SourcePorts)
+	ports, portRanges := kernel.NormalizePortSpecs(rule.Match.Ports)
+	sourcePorts, sourcePortRanges := kernel.NormalizePortSpecs(rule.Match.SourcePorts)
 	networks := kernel.NormalizeNetworks(rule.Match.Networks)
 
 	cloneBase := func(includeSourceCIDRs bool) (M, bool) {
@@ -626,10 +648,6 @@ func singboxOutboundForAction(action model.RouteAction) string {
 	}
 }
 
-func splitPorts(values []string) ([]int, []string) {
-	return kernel.NormalizePortSpecs(values, ":")
-}
-
 func copyStrings(src []string) []string {
 	if len(src) == 0 {
 		return nil
@@ -637,15 +655,6 @@ func copyStrings(src []string) []string {
 	out := make([]string, len(src))
 	copy(out, src)
 	return out
-}
-
-func mergeCustomSingbox(cfg M, kcfg config.KernelConfig) {
-	custom, err := kernel.LoadCustomConfig(kcfg.CustomConfig)
-	if err != nil {
-		nlog.Core().Error("failed to load custom sing-box config", "error", err)
-		return
-	}
-	mergeCustomSingboxMap(cfg, custom)
 }
 
 func mergeCustomSingboxMap(cfg M, custom map[string]any) {
@@ -860,7 +869,6 @@ func buildVMess(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 	base["users"] = userList
 
 	applyTransport(base, nc)
-	applyProxyProtocol(base, nc)
 	applyMultiplex(base, nc)
 
 	if nc.TLS == 1 {
@@ -874,7 +882,7 @@ func buildVMess(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 
 func buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
 	if nc.Decryption != "" && nc.Decryption != "none" {
-		nlog.Core().Warn("sing-box does not support VLESS encryption (decryption), use xray kernel for this feature")
+		nlog.Core().Warn("sing-box does not support VLESS encryption (decryption), ignoring")
 	}
 
 	base["type"] = "vless"
@@ -893,7 +901,6 @@ func buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
 	base["users"] = userList
 
 	applyTransport(base, nc)
-	applyProxyProtocol(base, nc)
 	applyMultiplex(base, nc)
 
 	if nc.TLS == 1 {
@@ -921,7 +928,6 @@ func buildTrojan(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 	base["users"] = userList
 
 	applyTransport(base, nc)
-	applyProxyProtocol(base, nc)
 	applyMultiplex(base, nc)
 
 	if nc.TLS == 1 {
@@ -1109,7 +1115,6 @@ func buildHTTP(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLS
 	}
 	base["users"] = userList
 
-	applyProxyProtocol(base, nc)
 	if nc.TLS == 1 {
 		if tls := buildTLSConfig(nc, tc); tls != nil {
 			base["tls"] = tls
@@ -1205,7 +1210,7 @@ func buildTLSConfig(nc *model.NodeSpec, tc kernel.TLSCert) M {
 	}
 
 	if nc.TLSSettings != nil {
-		if sn, ok := nc.TLSSettings["server_name"]; ok && sn != nil && sn != "" {
+		if sn, ok := nc.TLSSettings["server_name"].(string); ok && sn != "" {
 			t["server_name"] = sn
 		}
 		if alpn, ok := nc.TLSSettings["alpn"]; ok && alpn != nil {
@@ -1264,6 +1269,8 @@ func buildRealityConfig(nc *model.NodeSpec) M {
 		reality["short_id"] = ids
 	case []string:
 		reality["short_id"] = v
+	case int, int64, float64:
+		reality["short_id"] = []string{fmt.Sprintf("%v", v)}
 	}
 
 	dest := settings.Dest
@@ -1323,13 +1330,6 @@ func applyMultiplex(base M, nc *model.NodeSpec) {
 	}
 
 	base["multiplex"] = mux
-}
-
-func applyProxyProtocol(base M, nc *model.NodeSpec) {
-	// if !nc.GetProxyProtocol() {
-	// 	return
-	// }
-	// base["proxy_protocol"] = true
 }
 
 // extractECHInbound extracts ECH config for sing-box server (inbound).

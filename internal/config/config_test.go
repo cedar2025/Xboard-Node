@@ -25,7 +25,6 @@ panel:
   node_id: 5
   node_type: "v2ray"
 kernel:
-  type: singbox
   log_level: warn
 log:
   level: debug
@@ -46,8 +45,8 @@ log:
 	if cfg.Panel.NodeType != "v2ray" {
 		t.Errorf("node_type: got %q", cfg.Panel.NodeType)
 	}
-	if cfg.Kernel.Type != "singbox" {
-		t.Errorf("kernel.type: got %q", cfg.Kernel.Type)
+	if cfg.Kernel.LogLevel != "warn" {
+		t.Errorf("kernel.log_level: got %q", cfg.Kernel.LogLevel)
 	}
 	if cfg.Log.Level != "debug" {
 		t.Errorf("log.level: got %q", cfg.Log.Level)
@@ -64,9 +63,6 @@ panel:
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("Load: %v", err)
-	}
-	if cfg.Kernel.Type != "singbox" {
-		t.Errorf("default kernel.type: got %q, want singbox", cfg.Kernel.Type)
 	}
 	// config_dir should default to the directory containing the config file.
 	expectedDir := filepath.Dir(path)
@@ -141,61 +137,16 @@ panel:
 	}
 }
 
-func TestLoad_InvalidKernelType(t *testing.T) {
+func TestLoad_InvalidMachineID(t *testing.T) {
 	path := writeTemp(t, `
 panel:
   url: "https://example.com"
-  token: "tok"
-  node_id: 1
-kernel:
-  type: "invalid"
+machine:
+  machine_id: 0
+  token: "mach-tok"
 `)
-	_, err := Load(path)
-	if err == nil {
-		t.Fatal("expected error for invalid kernel type")
-	}
-}
-
-func TestLoad_XrayKernel(t *testing.T) {
-	path := writeTemp(t, `
-panel:
-  url: "https://example.com"
-  token: "tok"
-  node_id: 1
-kernel:
-  type: xray
-`)
-	cfg, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if cfg.Kernel.Type != "xray" {
-		t.Errorf("kernel.type: got %q, want xray", cfg.Kernel.Type)
-	}
-}
-
-func TestLoad_KernelTypeAliases(t *testing.T) {
-	for alias, expected := range map[string]string{
-		"xray-core": "xray",
-		"Xray":      "xray",
-		"sing-box":  "singbox",
-		"Sing-Box":  "singbox",
-	} {
-		path := writeTemp(t, fmt.Sprintf(`
-panel:
-  url: "https://example.com"
-  token: "tok"
-  node_id: 1
-kernel:
-  type: %s
-`, alias))
-		cfg, err := Load(path)
-		if err != nil {
-			t.Fatalf("Load with alias %q: %v", alias, err)
-		}
-		if cfg.Kernel.Type != expected {
-			t.Errorf("alias %q: got %q, want %q", alias, cfg.Kernel.Type, expected)
-		}
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected error for non-positive machine_id")
 	}
 }
 
@@ -310,8 +261,6 @@ standalone:
   users:
     - id: 1
       uuid: "11111111-1111-1111-1111-111111111111"
-kernel:
-  type: xray
 cert:
   cert_mode: none
 `)
@@ -343,8 +292,6 @@ standalone:
   node:
     protocol: "trojan"
     server_port: 443
-kernel:
-  type: singbox
 `)
 	_, err := Load(path)
 	if err == nil {
@@ -385,15 +332,11 @@ instances:
       url: "https://panel-a.example.com"
       token_env: "PANEL_A_TOKEN"
       node_id: 1
-    kernel:
-      type: singbox
   - panel:
       url: "https://panel-b.example.com"
     machine:
       machine_id: 2
       token_env: "PANEL_B_MACHINE_TOKEN"
-    kernel:
-      type: singbox
 `)
 	t.Setenv("PANEL_A_TOKEN", "token-a")
 	t.Setenv("PANEL_B_MACHINE_TOKEN", "token-b")
@@ -441,7 +384,6 @@ log:
   level: "debug"
   output: "stderr"
 kernel:
-  type: xray
   log_level: "error"
 node:
   push_interval: 42
@@ -473,9 +415,6 @@ instances:
 	if inst0.Log.Output != "stderr" {
 		t.Errorf("inst0 log.output: got %q, want %q", inst0.Log.Output, "stderr")
 	}
-	if inst0.Kernel.Type != "xray" {
-		t.Errorf("inst0 kernel.type: got %q, want %q", inst0.Kernel.Type, "xray")
-	}
 	if inst0.Kernel.LogLevel != "error" {
 		t.Errorf("inst0 kernel.log_level: got %q, want %q", inst0.Kernel.LogLevel, "error")
 	}
@@ -492,9 +431,6 @@ instances:
 	}
 	if inst1.Log.Output != "stderr" {
 		t.Errorf("inst1 log.output: got %q, want %q", inst1.Log.Output, "stderr")
-	}
-	if inst1.Kernel.Type != "xray" {
-		t.Errorf("inst1 kernel.type: got %q, want %q", inst1.Kernel.Type, "xray")
 	}
 }
 

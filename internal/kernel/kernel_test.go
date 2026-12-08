@@ -86,15 +86,12 @@ func TestCustomConfigProfileBoundaries(t *testing.T) {
 }
 
 func TestRouteCompilePortBoundaries(t *testing.T) {
-	ports, ranges := NormalizePortSpecs([]string{"abc:xyz", "70000", "2-1", "1-2:3"}, "-")
+	ports, ranges := NormalizePortSpecs([]string{"abc:xyz", "70000", "2-1", "1-2:3"})
 	if want := []int{70000}; !reflect.DeepEqual(ports, want) {
 		t.Errorf("ports = %v, want %v", ports, want)
 	}
-	if want := []string{"abc-xyz", "2-1", "1-2-3"}; !reflect.DeepEqual(ranges, want) {
+	if want := []string{"abc:xyz", "2:1", "1-2:3"}; !reflect.DeepEqual(ranges, want) {
 		t.Errorf("ranges = %v, want %v", ranges, want)
-	}
-	if got := FormatXrayPortSpecs([]string{"100:200", "80"}); got != "80,100-200" {
-		t.Errorf("FormatXrayPortSpecs() = %q", got)
 	}
 }
 

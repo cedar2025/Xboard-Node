@@ -2,18 +2,17 @@ package tracker
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"io"
 	"sort"
 	"sync"
 	"sync/atomic"
-
-	"github.com/cedar2025/xboard-node/internal/nlog"
 )
 
 // snapshot is an immutable point-in-time view of tracker state.
 // It is swapped atomically so readers never block writers.
 type snapshot struct {
-	traffic   map[int][2]int64        // userID → [upload, download] delta
 	aliveIPs  map[int]map[string]bool // userID → set of source IPs
 	online    map[int]int             // userID → distinct IP count
 	connCount int
@@ -30,10 +29,9 @@ type snapshot struct {
 // not O(connections).
 //
 // Thread safety: Process() acquires mu to update internal state, then
-// atomically publishes a new snapshot. All read methods (Flush*,
-// CurrentOnline, LogStats, *Speed) read the snapshot lock-free.
-// This eliminates contention between the 10s Process tick and the 60s
-// flush/push tick.
+// atomically publishes a new snapshot. Read methods using the snapshot
+// (FlushAliveIPs snapshot check, CurrentOnline, ActiveConnections, *Speed)
+// avoid contending with Process().
 type Tracker struct {
 	mu sync.Mutex
 
@@ -72,7 +70,6 @@ func New() *Tracker {
 	t.trackIntervalSec.Store(10)
 	// Publish initial empty snapshot.
 	t.live.Store(&snapshot{
-		traffic:  make(map[int][2]int64),
 		aliveIPs: make(map[int]map[string]bool),
 		online:   make(map[int]int),
 	})
@@ -137,7 +134,6 @@ func (t *Tracker) Process(
 
 	// Publish new snapshot (readers will see this atomically).
 	t.live.Store(&snapshot{
-		traffic:   copyTrafficMap(t.pendingTraffic),
 		aliveIPs:  kernelAliveIPs, // kernel provides fresh copy each tick
 		online:    online,
 		connCount: connCount,
@@ -147,7 +143,6 @@ func (t *Tracker) Process(
 }
 
 // FlushTraffic returns accumulated per-user traffic and resets the pending buffer.
-// Lock-free: reads from live snapshot, then acquires mu only to drain.
 func (t *Tracker) FlushTraffic() map[int][2]int64 {
 	t.mu.Lock()
 	data := t.pendingTraffic
@@ -278,6 +273,7 @@ func calcAliveIPsHash(aliveIPs map[int]map[string]bool) string {
 	}
 	sort.Ints(userIDs)
 
+	var uidBuf [8]byte
 	for _, uid := range userIDs {
 		ips := aliveIPs[uid]
 		// Sort IPs for consistent hashing
@@ -287,10 +283,12 @@ func calcAliveIPsHash(aliveIPs map[int]map[string]bool) string {
 		}
 		sort.Strings(ipList)
 
-		// Write user ID and IPs to hash
-		h.Write([]byte{byte(uid >> 24), byte(uid >> 16), byte(uid >> 8), byte(uid)})
+		// Write user ID and IPs to hash with delimiters
+		binary.LittleEndian.PutUint64(uidBuf[:], uint64(uid))
+		h.Write(uidBuf[:])
 		for _, ip := range ipList {
-			h.Write([]byte(ip))
+			io.WriteString(h, ip)
+			h.Write([]byte{0})
 		}
 	}
 
@@ -336,13 +334,6 @@ func (t *Tracker) RestoreAliveIPs(data map[int][]string) {
 	}
 }
 
-// LogStats logs current tracking statistics.
-// Lock-free: reads from live snapshot.
-func (t *Tracker) LogStats() {
-	s := t.live.Load()
-	nlog.TrackerStats(s.connCount, len(s.online))
-}
-
 // ActiveConnections returns the last observed active connection count.
 // Lock-free: reads from live snapshot.
 func (t *Tracker) ActiveConnections() int {
@@ -373,13 +364,4 @@ func (t *Tracker) OutboundSpeed() int64 {
 		interval = 10
 	}
 	return t.live.Load().outSpeed / interval
-}
-
-// copyTrafficMap creates a shallow copy of the traffic map.
-func copyTrafficMap(src map[int][2]int64) map[int][2]int64 {
-	dst := make(map[int][2]int64, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
 }
