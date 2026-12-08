@@ -2,10 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [dev, fix-dev, sing-box]
+    branches: [sing-box]
     tags: ["v*"]
   pull_request:
-    branches: [dev, sing-box]
+    branches: [sing-box]
   workflow_dispatch:
 
 permissions:
@@ -72,13 +72,13 @@ jobs:
 
   publish:
     name: Publish
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/dev' || startsWith(github.ref, 'refs/tags/v'))
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/sing-box' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     needs: build
     permissions:
       contents: write
     concurrency:
-      group: publish
+      group: publish-${{ github.ref }}
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
@@ -92,21 +92,39 @@ jobs:
         run: |
           set -eu
           publish=false
+          tag=""
+          prerelease=false
           latest=false
-          if [ "$REF" = refs/heads/dev ]; then
-            current=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/dev" --jq .object.sha)
+          if [ "$REF" = refs/heads/sing-box ]; then
+            current=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${REF_NAME}" --jq .object.sha)
             if [ "$current" = "$SHA" ]; then
               publish=true
+              tag="$REF_NAME"
+              prerelease=true
             fi
           elif [[ "$REF" = refs/tags/v* ]]; then
             publish=true
-            git fetch --force --tags
-            highest=$(git -c versionsort.suffix=- tag -l 'v*' --sort=-version:refname | tr -d '\r' | { IFS= read -r line; printf '%s' "$line"; })
-            if [[ "$REF_NAME" != *-* ]] && [ "$REF_NAME" = "$highest" ]; then
-              latest=true
+            tag="$REF_NAME"
+            if [[ "$REF_NAME" = *-* ]]; then
+              prerelease=true
+            else
+              git fetch --force --tags
+              highest=""
+              while IFS= read -r tag_name; do
+                tag_name=${tag_name%$'\r'}
+                case "$tag_name" in
+                  ""|*-*) continue ;;
+                  *) highest="$tag_name"; break ;;
+                esac
+              done < <(git -c versionsort.suffix=- tag -l 'v*' --sort=-version:refname)
+              if [ "$REF_NAME" = "$highest" ]; then
+                latest=true
+              fi
             fi
           fi
           echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
           echo "latest=$latest" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v4
         if: steps.metadata.outputs.publish == 'true'
@@ -120,19 +138,20 @@ jobs:
           for file in xboard-node-linux-amd64 xboard-node-linux-arm64 xbctl-linux-amd64 xbctl-linux-arm64; do
             test -s "dist/$file" || { echo "Missing or empty: $file" >&2; exit 1; }
           done
-      - name: Move development tag to built commit
-        if: steps.metadata.outputs.publish == 'true' && github.ref == 'refs/heads/dev'
+      - name: Move branch tag to built commit
+        if: steps.metadata.outputs.publish == 'true' && startsWith(github.ref, 'refs/heads/')
         env:
           SHA: ${{ github.sha }}
+          TAG: ${{ steps.metadata.outputs.tag }}
         run: |
-          git tag -f dev "$SHA"
-          git push origin refs/tags/dev --force
+          git tag -f "$TAG" "$SHA"
+          git push origin "refs/tags/$TAG" --force
       - name: Publish release
         if: steps.metadata.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref == 'refs/heads/dev' && 'dev' || github.ref_name }}
-          prerelease: ${{ github.ref == 'refs/heads/dev' }}
+          tag_name: ${{ steps.metadata.outputs.tag }}
+          prerelease: ${{ steps.metadata.outputs.prerelease }}
           make_latest: ${{ steps.metadata.outputs.latest }}
           fail_on_unmatched_files: true
           files: |
