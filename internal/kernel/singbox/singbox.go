@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
@@ -141,7 +142,7 @@ func (s *SingBox) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls 
 
 	// Fresh tracker on full restart.
 	s.connTracker = NewConnTracker(0)
-	s.connTracker.SetUserMap(buildUserMap(users))
+	s.connTracker.SetUserMap(buildUserMap(nodeConfig.Protocol, users))
 	if s.speedLimitFunc != nil {
 		s.connTracker.SetSpeedLimitFunc(s.speedLimitFunc)
 	}
@@ -304,7 +305,7 @@ func (s *SingBox) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls
 	// Trackers remain registered on the Router (which survives ReloadUsers).
 	// Only update the user map — do NOT re-register or traffic is double-counted.
 	if s.connTracker != nil {
-		s.connTracker.SetUserMap(buildUserMap(users))
+		s.connTracker.SetUserMap(buildUserMap(nodeConfig.Protocol, users))
 	}
 
 	nlog.Core().Debug("sing-box reloaded", "users", len(users))
@@ -506,7 +507,7 @@ func (s *SingBox) UpdateUsers(users []model.UserSpec) (added, removed int, err e
 	if added == 0 && removed == 0 {
 		// Only limits may have changed — update tracker map.
 		if s.connTracker != nil {
-			s.connTracker.SetUserMap(buildUserMap(users))
+			s.connTracker.SetUserMap(buildUserMap(s.nodeConfig.Protocol, users))
 		}
 		s.users = users
 		return 0, 0, nil
@@ -606,7 +607,7 @@ func (s *SingBox) reloadInboundsLocked(users []model.UserSpec) error {
 	}
 
 	if s.connTracker != nil {
-		s.connTracker.SetUserMap(buildUserMap(users))
+		s.connTracker.SetUserMap(buildUserMap(s.nodeConfig.Protocol, users))
 	}
 
 	nlog.Core().Debug("sing-box users hot-swapped", "users", len(users))
@@ -645,13 +646,15 @@ func (s *SingBox) CloseUserConnections(_ context.Context, uuid string) error {
 	return nil
 }
 
-// buildUserMap creates a UUID→userID mapping used by ConnTracker to attribute
-// connections to the correct user. All sing-box protocols use the user's UUID
-// as the inbound name/username, so this covers every protocol.
-func buildUserMap(users []model.UserSpec) map[string]int {
+// buildUserMap maps the authenticated inbound username to a panel user ID.
+func buildUserMap(protocol string, users []model.UserSpec) map[string]int {
 	m := make(map[string]int, len(users))
 	for _, u := range users {
 		m[u.UUID] = u.ID
+		if protocol == "naive" {
+			// Naive reports the numeric username configured by buildNaive.
+			m[strconv.Itoa(u.ID)] = u.ID
+		}
 	}
 	return m
 }

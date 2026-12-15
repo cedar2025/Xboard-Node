@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cedar2025/xboard-node/internal/config"
+	"github.com/cedar2025/xboard-node/internal/model"
 	"github.com/sagernet/sing-box/adapter"
 	singM "github.com/sagernet/sing/common/metadata"
 	"golang.org/x/time/rate"
@@ -113,6 +114,37 @@ func TestConnTrackerRoutedConnectionTracksTrafficAndAliveIPs(t *testing.T) {
 	}
 	if connCount != 0 {
 		t.Fatalf("connCount after close = %d, want 0", connCount)
+	}
+}
+
+func TestConnTrackerAttributesNaiveTrafficToPanelUser(t *testing.T) {
+	users := []model.UserSpec{{ID: 17, UUID: "uuid-17"}, {ID: 42, UUID: "uuid-42"}}
+	for _, tc := range []struct {
+		protocol string
+		username string
+		want     [2]int64
+	}{
+		{protocol: "naive", username: "42", want: [2]int64{2, 3}},
+		{protocol: "vmess", username: "42"},
+		{protocol: "vmess", username: "uuid-42", want: [2]int64{2, 3}},
+	} {
+		t.Run(tc.protocol+"/"+tc.username, func(t *testing.T) {
+			tracker := NewConnTracker(0)
+			tracker.SetUserMap(buildUserMap(tc.protocol, users))
+			base := &testConn{reads: [][]byte{[]byte("up")}}
+			conn := tracker.RoutedConnection(context.Background(), base, testInboundContext(tc.username, "1.1.1.1"), nil, nil)
+			defer conn.Close()
+			if _, err := conn.Read(make([]byte, 2)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.Write([]byte("abc")); err != nil {
+				t.Fatal(err)
+			}
+			traffic, _, _ := tracker.GetUserTraffic()
+			if traffic[42] != tc.want || traffic[17] != [2]int64{} {
+				t.Fatalf("traffic = %v, want user 42 traffic %v and no traffic for user 17", traffic, tc.want)
+			}
+		})
 	}
 }
 
